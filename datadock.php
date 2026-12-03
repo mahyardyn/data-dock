@@ -1124,3 +1124,3717 @@ final class SsoManager
  * drivers. Builders return SQL with `?` placeholders plus a parameter list;
  * data values are never interpolated, identifiers are always quoted here.
  */
+final class SqlDialect
+{
+    public const ENGINE_MYSQL = 'mysql';
+    public const ENGINE_POSTGRESQL = 'postgresql';
+    public const ENGINE_SQLITE = 'sqlite';
+
+    /** @var string[] */
+    private const ALLOWED_FUNCTIONS = ['NOW', 'UUID', 'MD5', 'SHA1', 'SHA2', 'UNHEX', 'CURRENT_TIMESTAMP'];
+
+    /** @var int[] */
+    private const SHA2_BITS = [224, 256, 384, 512];
+
+    public static function normalizeEngine(string $engine): string
+    {
+        $normalized = strtolower(trim($engine));
+        switch ($normalized) {
+            case 'mysql':
+            case 'mariadb':
+                return self::ENGINE_MYSQL;
+            case 'postgresql':
+            case 'postgres':
+            case 'pgsql':
+                return self::ENGINE_POSTGRESQL;
+            case 'sqlite':
+            case 'sqlite3':
+                return self::ENGINE_SQLITE;
+            default:
+                throw new InvalidArgumentException('Unsupported database engine: ' . $engine);
+        }
+    }
+
+    public static function quoteMysqlIdentifier(string $ident): string
+    {
+        self::assertValidIdentifier($ident);
+        return '`' . str_replace('`', '``', $ident) . '`';
+    }
+
+    public static function quoteStandardIdentifier(string $ident): string
+    {
+        self::assertValidIdentifier($ident);
+        return '"' . str_replace('"', '""', $ident) . '"';
+    }
+
+    public static function quoteIdentifier(string $ident, string $engine): string
+    {
+        $normalized = self::normalizeEngine($engine);
+        if ($normalized === self::ENGINE_MYSQL) {
+            return self::quoteMysqlIdentifier($ident);
+        }
+        return self::quoteStandardIdentifier($ident);
+    }
+
+    /**
+     * @param string[] $parts
+     */
+    public static function quoteQualifiedIdentifier(array $parts, string $engine): string
+    {
+        if ($parts === []) {
+            throw new InvalidArgumentException('Qualified identifier requires at least one part.');
+        }
+        $quoted = [];
+        foreach ($parts as $part) {
+            $quoted[] = self::quoteIdentifier((string) $part, $engine);
+        }
+        return implode('.', $quoted);
+    }
+
+    public static function normalizeOperator(string $operator, string $engine): string
+    {
+        $collapsed = preg_replace('/\s+/', ' ', trim($operator));
+        $op = strtoupper((string) ($collapsed ?? ''));
+        switch ($op) {
+            case '=':
+            case '!=':
+            case '<>':
+            case '<':
+            case '<=':
+            case '>':
+            case '>=':
+            case 'LIKE':
+            case 'NOT LIKE':
+            case 'IN':
+            case 'NOT IN':
+            case 'IS NULL':
+            case 'IS NOT NULL':
+            case 'BETWEEN':
+            case 'NOT BETWEEN':
+                return $op;
+            case 'REGEXP':
+                $normalized = self::normalizeEngine($engine);
+                if ($normalized !== self::ENGINE_MYSQL) {
+                    throw new InvalidArgumentException('REGEXP filters are only supported for MySQL/MariaDB.');
+                }
+                return $op;
+            default:
+                throw new InvalidArgumentException('Unsupported filter operator: ' . $operator);
+        }
+    }
+
+    public static function normalizeDirection(string $direction): string
+    {
+        $dir = strtoupper(trim($direction));
+        if ($dir === 'DESC') {
+            return 'DESC';
+        }
+        if ($dir === 'ASC' || $dir === '') {
+            return 'ASC';
+        }
+        throw new InvalidArgumentException('Unsupported sort direction: ' . $direction);
+    }
+
+    public static function validateSqlFunction(string $name): string
+    {
+        $normalized = strtoupper(trim($name));
+        if (substr($normalized, -2) === '()') {
+            $normalized = substr($normalized, 0, -2);
+        }
+        if (!in_array($normalized, self::ALLOWED_FUNCTIONS, true)) {
+            throw new InvalidArgumentException('SQL function is not in the allowlist: ' . $name);
+        }
+        return $normalized;
+    }
+
+    /**
+     * Builds an allowlisted SQL function expression for one dialect, appending
+     * any argument values to $params so they stay bound parameters.
+     *
+     * @param array $args
+     * @param array $params
+     */
+    public static function buildSqlFunctionExpression(string $name, array $args, string $engine, array &$params): string
+    {
+        $fn = self::validateSqlFunction($name);
+        $normalized = self::normalizeEngine($engine);
+        switch ($fn) {
+            case 'NOW':
+                self::assertArgCount($fn, $args, 0, 0);
+                if ($normalized === self::ENGINE_SQLITE) {
+                    throw new InvalidArgumentException('NOW() is not available in SQLite; use CURRENT_TIMESTAMP.');
+                }
+                return 'NOW()';
+            case 'UUID':
+                self::assertArgCount($fn, $args, 0, 0);
+                if ($normalized === self::ENGINE_MYSQL) {
+                    return 'UUID()';
+                }
+                if ($normalized === self::ENGINE_POSTGRESQL) {
+                    return 'gen_random_uuid()';
+                }
+                throw new InvalidArgumentException('UUID generation is not available in SQLite.');
+            case 'CURRENT_TIMESTAMP':
+                self::assertArgCount($fn, $args, 0, 0);
+                return $normalized === self::ENGINE_MYSQL ? 'CURRENT_TIMESTAMP()' : 'CURRENT_TIMESTAMP';
+            case 'MD5':
+                self::assertArgCount($fn, $args, 1, 1);
+                if ($normalized === self::ENGINE_SQLITE) {
+                    throw new InvalidArgumentException('MD5() is not available in SQLite.');
+                }
+                $params[] = reset($args);
+                return 'MD5(?)';
+            case 'SHA1':
+                self::assertArgCount($fn, $args, 1, 1);
+                if ($normalized !== self::ENGINE_MYSQL) {
+                    throw new InvalidArgumentException('SHA1() is only supported for MySQL/MariaDB.');
+                }
+                $params[] = reset($args);
+                return 'SHA1(?)';
+            case 'SHA2':
+                self::assertArgCount($fn, $args, 1, 2);
+                if ($normalized !== self::ENGINE_MYSQL) {
+                    throw new InvalidArgumentException('SHA2() is only supported for MySQL/MariaDB.');
+                }
+                $values = array_values($args);
+                $bits = 256;
+                if (count($values) === 2) {
+                    $bits = self::normalizeSha2Bits($values[1]);
+                }
+                $params[] = $values[0];
+                return 'SHA2(?,' . $bits . ')';
+            case 'UNHEX':
+                self::assertArgCount($fn, $args, 1, 1);
+                if ($normalized !== self::ENGINE_MYSQL) {
+                    throw new InvalidArgumentException('UNHEX() is only supported for MySQL/MariaDB.');
+                }
+                $params[] = reset($args);
+                return 'UNHEX(?)';
+            default:
+                throw new InvalidArgumentException('SQL function is not in the allowlist: ' . $name);
+        }
+    }
+
+    /**
+     * Resolves one row value into a SQL fragment: scalars become bound `?`
+     * parameters, `['__blob' => string]` becomes a hex blob literal, and
+     * `['__function' => name, 'value' => arg]` / `['__function' => name,
+     * 'args' => [...]]` becomes an allowlisted function expression.
+     *
+     * @param mixed $value
+     * @param array $params
+     */
+    public static function resolveValueExpression($value, string $engine, array &$params): string
+    {
+        if (is_array($value)) {
+            if (array_key_exists('__blob', $value)) {
+                return self::blobLiteral((string) $value['__blob'], $engine);
+            }
+            if (array_key_exists('__function', $value)) {
+                $args = [];
+                if (isset($value['args']) && is_array($value['args'])) {
+                    $args = $value['args'];
+                } elseif (array_key_exists('value', $value)) {
+                    $args = [$value['value']];
+                }
+                return self::buildSqlFunctionExpression((string) $value['__function'], $args, $engine, $params);
+            }
+            throw new InvalidArgumentException('Unsupported array value for a column; use a scalar, __blob, or __function marker.');
+        }
+        $params[] = $value;
+        return '?';
+    }
+
+    public static function blobLiteral(string $bytes, string $engine): string
+    {
+        $normalized = self::normalizeEngine($engine);
+        $hex = bin2hex($bytes);
+        if ($normalized === self::ENGINE_POSTGRESQL) {
+            return "'\\x" . $hex . "'::bytea";
+        }
+        return "X'" . $hex . "'";
+    }
+
+    /**
+     * Pure literal quoting for display/fallback paths (real CRUD binds params).
+     *
+     * @param mixed $value
+     */
+    public static function quoteValue($value, string $engine): string
+    {
+        $normalized = self::normalizeEngine($engine);
+        if ($value === null) {
+            return 'NULL';
+        }
+        if (is_bool($value)) {
+            if ($normalized === self::ENGINE_POSTGRESQL) {
+                return $value ? 'TRUE' : 'FALSE';
+            }
+            return $value ? '1' : '0';
+        }
+        if (is_int($value)) {
+            return (string) $value;
+        }
+        if (is_float($value)) {
+            if (!is_finite($value)) {
+                throw new InvalidArgumentException('Non-finite floats cannot be quoted as SQL literals.');
+            }
+            $encoded = json_encode($value);
+            if ($encoded === false) {
+                throw new InvalidArgumentException('Unable to quote float value.');
+            }
+            return (string) $encoded;
+        }
+        if (is_array($value)) {
+            if (array_key_exists('__blob', $value)) {
+                return self::blobLiteral((string) $value['__blob'], $engine);
+            }
+            if (array_key_exists('__function', $value)) {
+                $args = [];
+                if (isset($value['args']) && is_array($value['args'])) {
+                    $args = $value['args'];
+                } elseif (array_key_exists('value', $value)) {
+                    $args = [$value['value']];
+                }
+                $tempParams = [];
+                $expression = self::buildSqlFunctionExpression((string) $value['__function'], $args, $engine, $tempParams);
+                foreach ($tempParams as $param) {
+                    $pos = strpos($expression, '?');
+                    if ($pos === false) {
+                        break;
+                    }
+                    $expression = substr($expression, 0, $pos) . self::quoteValue($param, $engine) . substr($expression, $pos + 1);
+                }
+                return $expression;
+            }
+            throw new InvalidArgumentException('Unsupported array value for SQL literal quoting.');
+        }
+        if (is_string($value)) {
+            if ($normalized === self::ENGINE_MYSQL) {
+                return "'" . str_replace(['\\', "'"], ['\\\\', "''"], $value) . "'";
+            }
+            return "'" . str_replace("'", "''", $value) . "'";
+        }
+        throw new InvalidArgumentException('Unsupported value type for SQL literal quoting.');
+    }
+
+    /**
+     * @param array $filters list of ['column' => string, 'operator' => string, 'value' => mixed]
+     * @param array $params
+     */
+    public static function buildWhereClause(string $engine, array $filters, array &$params): string
+    {
+        $parts = [];
+        foreach ($filters as $filter) {
+            if (!is_array($filter) || !isset($filter['column']) || !isset($filter['operator'])) {
+                throw new InvalidArgumentException('Each filter requires a column and an operator.');
+            }
+            $column = self::quoteIdentifier((string) $filter['column'], $engine);
+            $op = self::normalizeOperator((string) $filter['operator'], $engine);
+            switch ($op) {
+                case 'IS NULL':
+                case 'IS NOT NULL':
+                    $parts[] = $column . ' ' . $op;
+                    break;
+                case 'IN':
+                case 'NOT IN':
+                    $values = $filter['value'] ?? null;
+                    if (!is_array($values) || $values === []) {
+                        throw new InvalidArgumentException($op . ' filter requires a non-empty array value.');
+                    }
+                    $exprs = [];
+                    foreach ($values as $item) {
+                        $exprs[] = self::resolveValueExpression($item, $engine, $params);
+                    }
+                    $parts[] = $column . ' ' . $op . ' (' . implode(',', $exprs) . ')';
+                    break;
+                case 'BETWEEN':
+                case 'NOT BETWEEN':
+                    $values = $filter['value'] ?? null;
+                    if (!is_array($values) || count($values) !== 2) {
+                        throw new InvalidArgumentException($op . ' filter requires exactly two values.');
+                    }
+                    $values = array_values($values);
+                    $low = self::resolveValueExpression($values[0], $engine, $params);
+                    $high = self::resolveValueExpression($values[1], $engine, $params);
+                    $parts[] = $column . ' ' . $op . ' ' . $low . ' AND ' . $high;
+                    break;
+                default:
+                    if (!array_key_exists('value', $filter)) {
+                        throw new InvalidArgumentException('Filter operator ' . $op . ' requires a value.');
+                    }
+                    $expr = self::resolveValueExpression($filter['value'], $engine, $params);
+                    $parts[] = $column . ' ' . $op . ' ' . $expr;
+                    break;
+            }
+        }
+        return $parts === [] ? '' : 'WHERE ' . implode(' AND ', $parts);
+    }
+
+    /**
+     * @param array $where column => value equality map
+     * @param array $params
+     */
+    public static function buildEqualityWhere(string $engine, array $where, array &$params): string
+    {
+        $parts = [];
+        foreach ($where as $column => $value) {
+            if (!is_string($column) || $column === '') {
+                throw new InvalidArgumentException('WHERE column names must be non-empty strings.');
+            }
+            $quoted = self::quoteIdentifier($column, $engine);
+            if ($value === null) {
+                $parts[] = $quoted . ' IS NULL';
+                continue;
+            }
+            $expr = self::resolveValueExpression($value, $engine, $params);
+            $parts[] = $quoted . ' = ' . $expr;
+        }
+        return $parts === [] ? '' : 'WHERE ' . implode(' AND ', $parts);
+    }
+
+    /**
+     * @param mixed $orderBy list of ['column' => string, 'direction' => string] or one such entry
+     */
+    public static function buildOrderBy(string $engine, $orderBy): string
+    {
+        if ($orderBy === null || $orderBy === [] || $orderBy === '') {
+            return '';
+        }
+        $entries = [];
+        if (is_array($orderBy) && isset($orderBy['column'])) {
+            $entries = [$orderBy];
+        } elseif (is_array($orderBy)) {
+            $entries = $orderBy;
+        } else {
+            throw new InvalidArgumentException('order_by must be a structured array.');
+        }
+        $parts = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry) || !isset($entry['column'])) {
+                throw new InvalidArgumentException('Each sort entry requires a column.');
+            }
+            $direction = self::normalizeDirection(isset($entry['direction']) ? (string) $entry['direction'] : 'ASC');
+            $parts[] = self::quoteIdentifier((string) $entry['column'], $engine) . ' ' . $direction;
+        }
+        return $parts === [] ? '' : 'ORDER BY ' . implode(', ', $parts);
+    }
+
+    /**
+     * @param array $options columns, filters, order_by, limit, offset
+     * @return array{sql: string, count_sql: string, params: array, count_params: array}
+     */
+    public static function buildSelectSql(string $engine, string $qualifiedTable, array $options): array
+    {
+        $normalized = self::normalizeEngine($engine);
+        $columns = $options['columns'] ?? ['*'];
+        if (!is_array($columns) || $columns === []) {
+            throw new InvalidArgumentException('Select columns must be a non-empty array.');
+        }
+        $columnSql = [];
+        foreach ($columns as $column) {
+            $name = (string) $column;
+            $columnSql[] = $name === '*' ? '*' : self::quoteIdentifier($name, $engine);
+        }
+        $filters = $options['filters'] ?? [];
+        if (!is_array($filters)) {
+            throw new InvalidArgumentException('Select filters must be an array.');
+        }
+        $params = [];
+        $where = self::buildWhereClause($engine, $filters, $params);
+        $orderKey = isset($options['order_by']) ? 'order_by' : (isset($options['orderBy']) ? 'orderBy' : null);
+        $order = $orderKey !== null ? self::buildOrderBy($engine, $options[$orderKey]) : '';
+        $limitFragment = self::buildLimitFragment($normalized, $options);
+        $sql = 'SELECT ' . implode(', ', $columnSql) . ' FROM ' . $qualifiedTable
+            . ($where !== '' ? ' ' . $where : '')
+            . ($order !== '' ? ' ' . $order : '')
+            . $limitFragment;
+        $countSql = 'SELECT COUNT(*) AS total_count FROM ' . $qualifiedTable
+            . ($where !== '' ? ' ' . $where : '');
+        return ['sql' => $sql, 'count_sql' => $countSql, 'params' => $params, 'count_params' => $params];
+    }
+
+    /**
+     * @param array $data column => value map
+     * @return array{sql: string, params: array}
+     */
+    public static function buildInsertSql(string $engine, string $qualifiedTable, array $data): array
+    {
+        if ($data === []) {
+            throw new InvalidArgumentException('Insert data must not be empty.');
+        }
+        $params = [];
+        $columns = [];
+        $exprs = [];
+        foreach ($data as $column => $value) {
+            if (!is_string($column) || $column === '') {
+                throw new InvalidArgumentException('Inserted column names must be non-empty strings.');
+            }
+            $columns[] = self::quoteIdentifier($column, $engine);
+            $exprs[] = self::resolveValueExpression($value, $engine, $params);
+        }
+        $sql = 'INSERT INTO ' . $qualifiedTable . ' (' . implode(', ', $columns) . ') VALUES (' . implode(', ', $exprs) . ')';
+        return ['sql' => $sql, 'params' => $params];
+    }
+
+    /**
+     * @param array $data column => value map
+     * @param array $where column => value equality map (must be non-empty)
+     * @return array{sql: string, params: array}
+     */
+    public static function buildUpdateSql(string $engine, string $qualifiedTable, array $data, array $where): array
+    {
+        if ($data === []) {
+            throw new InvalidArgumentException('Update data must not be empty.');
+        }
+        if ($where === []) {
+            throw new InvalidArgumentException('Refusing UPDATE without a WHERE clause.');
+        }
+        $params = [];
+        $assignments = [];
+        foreach ($data as $column => $value) {
+            if (!is_string($column) || $column === '') {
+                throw new InvalidArgumentException('Updated column names must be non-empty strings.');
+            }
+            $assignments[] = self::quoteIdentifier($column, $engine) . ' = ' . self::resolveValueExpression($value, $engine, $params);
+        }
+        $whereSql = self::buildEqualityWhere($engine, $where, $params);
+        $sql = 'UPDATE ' . $qualifiedTable . ' SET ' . implode(', ', $assignments) . ' ' . $whereSql;
+        return ['sql' => $sql, 'params' => $params];
+    }
+
+    /**
+     * @param array $where column => value equality map (must be non-empty)
+     * @return array{sql: string, params: array}
+     */
+    public static function buildDeleteSql(string $engine, string $qualifiedTable, array $where): array
+    {
+        if ($where === []) {
+            throw new InvalidArgumentException('Refusing DELETE without a WHERE clause.');
+        }
+        $params = [];
+        $whereSql = self::buildEqualityWhere($engine, $where, $params);
+        return ['sql' => 'DELETE FROM ' . $qualifiedTable . ' ' . $whereSql, 'params' => $params];
+    }
+
+    /**
+     * @param array $options
+     */
+    private static function buildLimitFragment(string $normalizedEngine, array $options): string
+    {
+        $hasLimit = isset($options['limit']);
+        $hasOffset = isset($options['offset']);
+        $limit = 0;
+        $offset = 0;
+        if ($hasLimit) {
+            $limit = self::normalizeLimitValue($options['limit'], 'limit');
+            if ($limit > 10000) {
+                $limit = 10000;
+            }
+        }
+        if ($hasOffset) {
+            $offset = self::normalizeLimitValue($options['offset'], 'offset');
+        }
+        if (!$hasLimit && !$hasOffset) {
+            return '';
+        }
+        if (!$hasLimit) {
+            $limitSql = $normalizedEngine === self::ENGINE_MYSQL ? '18446744073709551615' : '-1';
+        } else {
+            $limitSql = (string) (int) $limit;
+        }
+        $sql = 'LIMIT ' . $limitSql;
+        if ($hasOffset) {
+            $sql .= ' OFFSET ' . (int) $offset;
+        }
+        return ' ' . $sql;
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private static function normalizeLimitValue($value, string $name): int
+    {
+        if (is_int($value)) {
+            $number = $value;
+        } elseif (is_string($value) && preg_match('/^\d+$/', trim($value)) === 1) {
+            $number = (int) trim($value);
+        } else {
+            throw new InvalidArgumentException('Select ' . $name . ' must be a non-negative integer.');
+        }
+        if ($number < 0) {
+            throw new InvalidArgumentException('Select ' . $name . ' must not be negative.');
+        }
+        return $number;
+    }
+
+    /**
+     * @param mixed $bits
+     */
+    private static function normalizeSha2Bits($bits): int
+    {
+        if (is_string($bits) && preg_match('/^\d+$/', trim($bits)) === 1) {
+            $bits = (int) trim($bits);
+        }
+        if (!is_int($bits) || !in_array($bits, self::SHA2_BITS, true)) {
+            throw new InvalidArgumentException('SHA2 bit length must be one of 224, 256, 384, 512.');
+        }
+        return $bits;
+    }
+
+    /**
+     * @param array $args
+     */
+    private static function assertArgCount(string $fn, array $args, int $min, int $max): void
+    {
+        $count = count($args);
+        if ($count < $min || $count > $max) {
+            throw new InvalidArgumentException(
+                'SQL function ' . $fn . ' expects ' . $min . ($min === $max ? '' : '-' . $max) . ' argument(s).'
+            );
+        }
+    }
+
+    public static function normalizeFkAction(string $action): string
+    {
+        $upper = strtoupper(trim($action));
+        switch ($upper) {
+            case 'CASCADE':
+            case 'SET NULL':
+            case 'NO ACTION':
+            case 'SET DEFAULT':
+            case 'RESTRICT':
+                return $upper;
+            default:
+                return 'RESTRICT';
+        }
+    }
+
+    /**
+     * @param array $columns
+     * @param array $options
+     */
+    public static function buildCreateTableDdl(string $engine, string $table, array $columns, array $options = [], ?string $schema = null): string
+    {
+        $normalized = self::normalizeEngine($engine);
+        if ($columns === []) {
+            throw new InvalidArgumentException('At least one column is required.');
+        }
+        $qualified = $schema !== null && $schema !== '' && $normalized === self::ENGINE_POSTGRESQL
+            ? self::quoteQualifiedIdentifier([$schema, $table], $normalized)
+            : self::quoteIdentifier($table, $normalized);
+
+        $defs = [];
+        $pkCols = [];
+        foreach ($columns as $col) {
+            if (!is_array($col)) {
+                throw new InvalidArgumentException('Invalid column definition.');
+            }
+            $name = trim((string) ($col['name'] ?? ''));
+            self::assertValidIdentifier($name);
+            $type = trim((string) ($col['type'] ?? 'TEXT'));
+            if ($type === '' || preg_match('/^[A-Za-z0-9_ ()\',\.\-]+$/', $type) !== 1) {
+                throw new InvalidArgumentException('Invalid column type for ' . $name);
+            }
+            $len = trim((string) ($col['length'] ?? ''));
+            if ($len !== '' && strpos($type, '(') === false && preg_match('/^[0-9,\s\'"]+$/', $len) === 1) {
+                $type .= '(' . $len . ')';
+            }
+
+            $colSql = self::quoteIdentifier($name, $normalized) . ' ' . $type;
+            if ($normalized === self::ENGINE_MYSQL) {
+                if (!empty($col['unsigned'])) {
+                    $colSql .= ' UNSIGNED';
+                }
+                if (!empty($col['zerofill'])) {
+                    $colSql .= ' ZEROFILL';
+                }
+                if (!empty($col['binary'])) {
+                    $colSql .= ' BINARY';
+                }
+                $charset = trim((string) ($col['charset'] ?? ''));
+                if ($charset !== '' && preg_match('/^[A-Za-z0-9_]+$/', $charset) === 1) {
+                    $colSql .= ' CHARACTER SET ' . $charset;
+                }
+                $collation = trim((string) ($col['collation'] ?? ''));
+                if ($collation !== '' && preg_match('/^[A-Za-z0-9_]+$/', $collation) === 1) {
+                    $colSql .= ' COLLATE ' . $collation;
+                }
+            }
+
+            $isPk = !empty($col['primary_key']) || !empty($col['primary']);
+            $isAi = !empty($col['auto_increment']);
+            $nullable = array_key_exists('nullable', $col) ? (bool) $col['nullable'] : true;
+
+            if ($normalized === self::ENGINE_SQLITE && $isPk && $isAi && strtoupper($type) === 'INTEGER') {
+                $colSql .= ' PRIMARY KEY AUTOINCREMENT';
+                $isPk = false; // Handled inline for SQLite rowid alias
+            } elseif ($normalized === self::ENGINE_POSTGRESQL && $isAi) {
+                if (stripos($type, 'SERIAL') === false && stripos($type, 'IDENTITY') === false) {
+                    $colSql .= ' GENERATED ALWAYS AS IDENTITY';
+                }
+            }
+
+            if (!$nullable && !($normalized === self::ENGINE_SQLITE && $isAi)) {
+                $colSql .= ' NOT NULL';
+            }
+
+            $genExpr = trim((string) ($col['generated_expr'] ?? ''));
+            if ($genExpr !== '') {
+                $genMode = strtoupper(trim((string) ($col['generated_mode'] ?? 'VIRTUAL'))) === 'STORED' ? 'STORED' : 'VIRTUAL';
+                $colSql .= ' GENERATED ALWAYS AS (' . $genExpr . ') ' . $genMode;
+            } elseif (array_key_exists('default', $col) && $col['default'] !== null && $col['default'] !== '') {
+                $def = (string) $col['default'];
+                $upperDef = strtoupper(trim($def));
+                if ($upperDef === 'NULL' || $upperDef === 'CURRENT_TIMESTAMP' || $upperDef === 'CURRENT_TIMESTAMP()' || is_numeric($def)) {
+                    $colSql .= ' DEFAULT ' . $def;
+                } else {
+                    $colSql .= " DEFAULT '" . str_replace("'", "''", $def) . "'";
+                }
+            }
+
+            if ($normalized === self::ENGINE_MYSQL) {
+                if (!empty($col['on_update'])) {
+                    $colSql .= ' ON UPDATE CURRENT_TIMESTAMP';
+                }
+                if ($isAi) {
+                    $colSql .= ' AUTO_INCREMENT';
+                }
+                $comment = trim((string) ($col['comment'] ?? ''));
+                if ($comment !== '') {
+                    $colSql .= " COMMENT '" . str_replace("'", "''", $comment) . "'";
+                }
+            }
+
+            $defs[] = $colSql;
+            if ($isPk) {
+                $pkCols[] = self::quoteIdentifier($name, $normalized);
+            }
+        }
+
+        if ($pkCols !== []) {
+            $defs[] = 'PRIMARY KEY (' . implode(', ', $pkCols) . ')';
+        }
+
+        if (!empty($options['foreign_keys']) && is_array($options['foreign_keys'])) {
+            foreach ($options['foreign_keys'] as $fk) {
+                if (!is_array($fk) || empty($fk['column']) || empty($fk['ref_table']) || empty($fk['ref_column'])) {
+                    continue;
+                }
+                $fkName = trim((string) ($fk['name'] ?? ''));
+                $fkPrefix = $fkName !== '' ? 'CONSTRAINT ' . self::quoteIdentifier($fkName, $normalized) . ' ' : '';
+                $onDel = self::normalizeFkAction((string) ($fk['on_delete'] ?? 'RESTRICT'));
+                $onUpd = self::normalizeFkAction((string) ($fk['on_update'] ?? 'RESTRICT'));
+                $defs[] = $fkPrefix
+                    . 'FOREIGN KEY (' . self::quoteIdentifier((string) $fk['column'], $normalized) . ') '
+                    . 'REFERENCES ' . self::quoteIdentifier((string) $fk['ref_table'], $normalized)
+                    . ' (' . self::quoteIdentifier((string) $fk['ref_column'], $normalized) . ') '
+                    . 'ON DELETE ' . $onDel . ' ON UPDATE ' . $onUpd;
+            }
+        }
+
+        $sql = 'CREATE TABLE ' . $qualified . " (\n  " . implode(",\n  ", $defs) . "\n)";
+        if ($normalized === self::ENGINE_MYSQL) {
+            $eng = trim((string) ($options['engine'] ?? 'InnoDB'));
+            if ($eng !== '' && preg_match('/^[A-Za-z0-9_]+$/', $eng) === 1) {
+                $sql .= ' ENGINE=' . $eng;
+            }
+            $coll = trim((string) ($options['collation'] ?? 'utf8mb4_unicode_ci'));
+            if ($coll !== '' && preg_match('/^[A-Za-z0-9_]+$/', $coll) === 1) {
+                $sql .= ' DEFAULT CHARSET=utf8mb4 COLLATE=' . $coll;
+            }
+            $tComment = trim((string) ($options['comment'] ?? ''));
+            if ($tComment !== '') {
+                $sql .= " COMMENT='" . str_replace("'", "''", $tComment) . "'";
+            }
+        } elseif ($normalized === self::ENGINE_SQLITE && !empty($options['strict'])) {
+            $sql .= ' STRICT';
+        }
+        return $sql;
+    }
+
+    private static function assertValidIdentifier(string $ident): void
+    {
+        if ($ident === '' || strpos($ident, "\0") !== false) {
+            throw new InvalidArgumentException('Identifier must be a non-empty string without null bytes.');
+        }
+    }
+}
+
+/**
+ * Dialect driver contract shared by MySQL/MariaDB, PostgreSQL, and SQLite.
+ * Metadata lists return associative rows; `selectRows` accepts an options
+ * array (columns, filters, order_by, limit, offset) and returns
+ * `['rows' => [...], 'total' => int]`; `executeRawQuery` returns
+ * `['columns' => string[], 'rows' => [...], 'affected' => int]`.
+ */
+interface DatabaseDriverInterface
+{
+    public function connect(): void;
+    public function close(): void;
+    public function getEngine(): string;
+    public function getServerVersion(): string;
+
+    /**
+     * @return array
+     */
+    public function getCapabilities(): array;
+
+    public function quoteIdentifier(string $ident): string;
+
+    /**
+     * @param mixed $value
+     */
+    public function quoteValue($value): string;
+
+    /**
+     * @return array
+     */
+    public function listDatabases(): array;
+
+    public function selectDatabase(string $db, ?string $schema = null): void;
+
+    /**
+     * @return array string[] schema names (MySQL: database names, SQLite: ['main'])
+     */
+    public function listSchemas(): array;
+
+    /**
+     * @return array
+     */
+    public function listTables(string $db, ?string $schema = null): array;
+
+    /**
+     * @return array
+     */
+    public function getTableColumns(string $db, string $table, ?string $schema = null): array;
+
+    /**
+     * @return array
+     */
+    public function getTableIndexes(string $db, string $table, ?string $schema = null): array;
+
+    /**
+     * @return array
+     */
+    public function getTableForeignKeys(string $db, string $table, ?string $schema = null): array;
+
+    public function getTableDdl(string $db, string $table, ?string $schema = null): string;
+
+    /**
+     * @param array $options columns, filters, order_by, limit, offset
+     * @return array{rows: array, total: int}
+     */
+    public function selectRows(string $db, string $table, array $options = [], ?string $schema = null): array;
+
+    /**
+     * @param array $filters
+     */
+    public function countRows(string $db, string $table, array $filters = [], ?string $schema = null): int;
+
+    /**
+     * @param array $data column => value map (values may be __blob/__function markers)
+     * @return string last insert id
+     */
+    public function insertRow(string $db, string $table, array $data, ?string $schema = null): string;
+
+    /**
+     * @param array $data column => value map
+     * @param array $where column => value equality map (non-empty)
+     * @return int affected rows
+     */
+    public function updateRow(string $db, string $table, array $data, array $where, ?string $schema = null): int;
+
+    /**
+     * @param array $where column => value equality map (non-empty)
+     * @return int affected rows
+     */
+    public function deleteRows(string $db, string $table, array $where, ?string $schema = null): int;
+
+    /**
+     * @return array{columns: string[], rows: array, affected: int}
+     */
+    public function executeRawQuery(string $sql): array;
+
+    /**
+     * @return array plan rows (associative arrays)
+     */
+    public function explainQuery(string $sql): array;
+
+    /**
+     * @return iterable<int, array>
+     */
+    public function iterateUnbuffered(string $sql): iterable;
+
+    /**
+     * @param array $columns
+     * @param array $options
+     */
+    public function createTable(string $db, string $table, array $columns, array $options = [], ?string $schema = null): string;
+
+    /**
+     * @param array $spec
+     */
+    public function alterTable(string $db, string $table, array $spec, ?string $schema = null): string;
+
+    /**
+     * @param array $spec
+     */
+    public function manageIndex(string $db, string $table, array $spec, ?string $schema = null): string;
+
+    /**
+     * @param array $spec
+     */
+    public function manageForeignKey(string $db, string $table, array $spec, ?string $schema = null): string;
+
+    /**
+     * @param array $options
+     */
+    public function createDatabase(string $name, array $options = []): void;
+
+    public function dropDatabase(string $name): void;
+
+    /**
+     * @param array $options
+     * @return array
+     */
+    public function tableOperation(string $db, string $table, string $op, array $options = [], ?string $schema = null): array;
+}
+
+/**
+ * Shared PDO scaffolding for the PostgreSQL and SQLite drivers: lazy native-
+ * prepare connection, typed parameter binding, and CRUD built on SqlDialect.
+ */
+abstract class PdoDriverBase implements DatabaseDriverInterface
+{
+    /** @var array */
+    protected array $profile;
+
+    protected ?PDO $pdo = null;
+    protected string $currentDatabase = '';
+    protected string $currentSchema = '';
+
+    /**
+     * @param array $profile
+     */
+    public function __construct(array $profile)
+    {
+        $this->profile = $profile;
+    }
+
+    abstract protected function connectPdo(): PDO;
+
+    abstract protected function fetchServerVersion(PDO $pdo): string;
+
+    abstract protected function qualifiedTable(string $db, string $table, ?string $schema): string;
+
+    abstract protected function explainPrefix(): string;
+
+    /**
+     * @return array
+     */
+    abstract public function listDatabases(): array;
+
+    /**
+     * @return array
+     */
+    abstract public function listSchemas(): array;
+
+    /**
+     * @return array
+     */
+    abstract public function listTables(string $db, ?string $schema = null): array;
+
+    /**
+     * @return array
+     */
+    abstract public function getTableColumns(string $db, string $table, ?string $schema = null): array;
+
+    /**
+     * @return array
+     */
+    abstract public function getTableIndexes(string $db, string $table, ?string $schema = null): array;
+
+    /**
+     * @return array
+     */
+    abstract public function getTableForeignKeys(string $db, string $table, ?string $schema = null): array;
+
+    protected function runPdoStatement(PDO $pdo, string $sql): void
+    {
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute();
+    }
+
+    /**
+     * @return iterable<int, array>
+     */
+    public function iterateUnbuffered(string $sql): iterable
+    {
+        $stmt = $this->prepareRawStatement($sql);
+        $stmt->execute();
+        while (($row = $stmt->fetch(PDO::FETCH_ASSOC)) !== false) {
+            yield $row;
+        }
+        $stmt->closeCursor();
+    }
+
+    abstract public function getTableDdl(string $db, string $table, ?string $schema = null): string;
+
+    public function connect(): void
+    {
+        if ($this->pdo === null) {
+            $this->pdo = $this->connectPdo();
+        }
+    }
+
+    public function close(): void
+    {
+        $this->pdo = null;
+    }
+
+    public function getServerVersion(): string
+    {
+        $version = $this->fetchServerVersion($this->pdo());
+        if ($version === '') {
+            throw new RuntimeException('Unable to determine server version.');
+        }
+        return $version;
+    }
+
+    public function quoteIdentifier(string $ident): string
+    {
+        return SqlDialect::quoteIdentifier($ident, $this->getEngine());
+    }
+
+    /**
+     * @param mixed $value
+     */
+    public function quoteValue($value): string
+    {
+        return SqlDialect::quoteValue($value, $this->getEngine());
+    }
+
+    public function selectRows(string $db, string $table, array $options = [], ?string $schema = null): array
+    {
+        $qualified = $this->qualifiedTable($db, $table, $schema);
+        $built = SqlDialect::buildSelectSql($this->getEngine(), $qualified, $options);
+        $rows = $this->runRows($built['sql'], $built['params']);
+        $countRows = $this->runRows($built['count_sql'], $built['count_params']);
+        $total = 0;
+        if ($countRows !== [] && isset($countRows[0]['total_count'])) {
+            $total = (int) $countRows[0]['total_count'];
+        }
+        return ['rows' => $rows, 'total' => $total];
+    }
+
+    public function countRows(string $db, string $table, array $filters = [], ?string $schema = null): int
+    {
+        $qualified = $this->qualifiedTable($db, $table, $schema);
+        $params = [];
+        $where = SqlDialect::buildWhereClause($this->getEngine(), $filters, $params);
+        $rows = $this->runRows('SELECT COUNT(*) AS total_count FROM ' . $qualified . ($where !== '' ? ' ' . $where : ''), $params);
+        if ($rows !== [] && isset($rows[0]['total_count'])) {
+            return (int) $rows[0]['total_count'];
+        }
+        return 0;
+    }
+
+    public function insertRow(string $db, string $table, array $data, ?string $schema = null): string
+    {
+        $built = SqlDialect::buildInsertSql($this->getEngine(), $this->qualifiedTable($db, $table, $schema), $data);
+        $result = $this->runStatement($built['sql'], $built['params']);
+        return (string) $result['insert_id'];
+    }
+
+    public function updateRow(string $db, string $table, array $data, array $where, ?string $schema = null): int
+    {
+        $built = SqlDialect::buildUpdateSql($this->getEngine(), $this->qualifiedTable($db, $table, $schema), $data, $where);
+        $result = $this->runStatement($built['sql'], $built['params']);
+        return (int) $result['affected'];
+    }
+
+    public function deleteRows(string $db, string $table, array $where, ?string $schema = null): int
+    {
+        $built = SqlDialect::buildDeleteSql($this->getEngine(), $this->qualifiedTable($db, $table, $schema), $where);
+        $result = $this->runStatement($built['sql'], $built['params']);
+        return (int) $result['affected'];
+    }
+
+    public function executeRawQuery(string $sql): array
+    {
+        $statement = $this->prepareRawStatement($sql);
+        try {
+            $statement->execute();
+        } catch (PDOException $e) {
+            $this->onQueryException($e);
+            throw $e;
+        }
+        if ($statement->columnCount() > 0) {
+            $columns = [];
+            for ($i = 0; $i < $statement->columnCount(); $i++) {
+                $meta = $statement->getColumnMeta($i);
+                $columns[] = is_array($meta) && isset($meta['name']) ? (string) $meta['name'] : (string) $i;
+            }
+            $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+            if (!is_array($rows)) {
+                $rows = [];
+            }
+            return ['columns' => $columns, 'rows' => $rows, 'affected' => count($rows)];
+        }
+        return ['columns' => [], 'rows' => [], 'affected' => $statement->rowCount()];
+    }
+
+    public function explainQuery(string $sql): array
+    {
+        $trimmed = trim($sql);
+        if ($trimmed === '') {
+            throw new InvalidArgumentException('EXPLAIN requires a non-empty query.');
+        }
+        $toExplain = stripos($trimmed, 'EXPLAIN') === 0 ? rtrim($trimmed, ';') : $this->explainPrefix() . rtrim($trimmed, ';');
+        return $this->runRows($toExplain);
+    }
+
+    /** @param mixed $default */
+    protected function profileString(array $keys, string $default = ''): string
+    {
+        foreach ($keys as $key) {
+            $value = $this->profile[$key] ?? null;
+            if (is_string($value) && $value !== '') {
+                return $value;
+            }
+            if (is_int($value)) {
+                return (string) $value;
+            }
+        }
+        return $default;
+    }
+
+    /**
+     * @param mixed $default
+     * @return mixed
+     */
+    protected function profileValue(array $keys, $default = null)
+    {
+        foreach ($keys as $key) {
+            if (isset($this->profile[$key])) {
+                return $this->profile[$key];
+            }
+        }
+        return $default;
+    }
+
+    protected function profileBool(array $keys): bool
+    {
+        $value = $this->profileValue($keys, false);
+        if ($value === true || $value === 1) {
+            return true;
+        }
+        if (is_string($value)) {
+            $lower = strtolower(trim($value));
+            return $lower === '1' || $lower === 'true' || $lower === 'yes' || $lower === 'on';
+        }
+        return false;
+    }
+
+    protected function onQueryException(PDOException $e): void
+    {
+    }
+
+    /**
+     * @param array $params
+     * @return array
+     */
+    protected function runRows(string $sql, array $params = []): array
+    {
+        try {
+            $stmt = $this->pdo()->prepare($sql);
+            $this->bindParams($stmt, $params);
+            $stmt->execute();
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            return is_array($rows) ? $rows : [];
+        } catch (PDOException $e) {
+            $this->onQueryException($e);
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array $params
+     * @return array{affected: int, insert_id: string}
+     */
+    protected function runStatement(string $sql, array $params = []): array
+    {
+        try {
+            $stmt = $this->pdo()->prepare($sql);
+            $this->bindParams($stmt, $params);
+            $stmt->execute();
+            $insertId = $this->pdo()->lastInsertId();
+            return [
+                'affected' => $stmt->rowCount(),
+                'insert_id' => $insertId === false ? '' : (string) $insertId,
+            ];
+        } catch (PDOException $e) {
+            $this->onQueryException($e);
+            throw $e;
+        }
+    }
+
+    protected function prepareRawStatement(string $sql): PDOStatement
+    {
+        $trimmed = trim($sql);
+        if ($trimmed === '') {
+            throw new InvalidArgumentException('Raw query must not be empty.');
+        }
+        try {
+            return $this->pdo()->prepare(rtrim($trimmed, ';'));
+        } catch (PDOException $e) {
+            $this->onQueryException($e);
+            throw $e;
+        }
+    }
+
+    protected function pdo(): PDO
+    {
+        if ($this->pdo === null) {
+            $this->connect();
+        }
+        if ($this->pdo === null) {
+            throw new RuntimeException('Database connection is unavailable.');
+        }
+        return $this->pdo;
+    }
+
+    /**
+     * @param array $params
+     */
+    protected function bindParams(PDOStatement $stmt, array $params): void
+    {
+        $position = 1;
+        foreach ($params as $value) {
+            $stmt->bindValue($position, $value, $this->paramType($value));
+            $position++;
+        }
+    }
+
+    /**
+     * @param mixed $value
+     */
+    protected function paramType($value): int
+    {
+        if ($value === null) {
+            return PDO::PARAM_NULL;
+        }
+        if (is_bool($value)) {
+            return PDO::PARAM_BOOL;
+        }
+        if (is_int($value)) {
+            return PDO::PARAM_INT;
+        }
+        return PDO::PARAM_STR;
+    }
+}
+
+/**
+ * PostgreSQL driver (`pdo_pgsql`): pg_catalog + information_schema metadata,
+ * `pg_class.reltuples` row estimates, and ROLLBACK recovery for aborted
+ * transaction states (SQLSTATE 25P02).
+ */
+final class PostgresDriver extends PdoDriverBase
+{
+    /**
+     * @param array $profile
+     */
+    public function __construct(array $profile)
+    {
+        parent::__construct($profile);
+        $database = $this->profileString(['database', 'db']);
+        if ($database === '') {
+            $database = $this->profileString(['username', 'user']);
+        }
+        $this->currentDatabase = $database;
+        $schema = $this->profileString(['schema'], 'public');
+        $this->currentSchema = $schema !== '' ? $schema : 'public';
+    }
+
+    public function getEngine(): string
+    {
+        return SqlDialect::ENGINE_POSTGRESQL;
+    }
+
+    /**
+     * @return array
+     */
+    public function getCapabilities(): array
+    {
+        return [
+            'engine' => $this->getEngine(),
+            'server_version' => $this->getServerVersion(),
+            'supports_schemas' => true,
+            'supports_views' => true,
+            'supports_triggers' => true,
+            'supports_routines' => true,
+            'default_schema' => $this->currentSchema !== '' ? $this->currentSchema : 'public',
+            'sslmode' => $this->sslMode(),
+        ];
+    }
+
+    public function selectDatabase(string $db, ?string $schema = null): void
+    {
+        if ($db === '' && ($schema === null || $schema === '')) {
+            throw new InvalidArgumentException('Database name must not be empty.');
+        }
+        $schemaName = $this->effectiveSchema($schema);
+        if ($db !== '' && $db !== $this->currentDatabase) {
+            $this->close();
+            $this->currentDatabase = $db;
+            $this->currentSchema = $schemaName;
+            $this->connect();
+            return;
+        }
+        $this->currentSchema = $schemaName;
+        if ($this->pdo !== null) {
+            $this->pdo->query('SET search_path TO ' . SqlDialect::quoteStandardIdentifier($schemaName));
+        }
+    }
+
+    /**
+     * @return array
+     */
+    public function listDatabases(): array
+    {
+        try {
+            $rows = $this->runRows('SELECT datname AS name FROM pg_database WHERE datistemplate = false ORDER BY datname');
+            $databases = [];
+            foreach ($rows as $row) {
+                $databases[] = ['name' => (string) ($row['name'] ?? '')];
+            }
+            if ($databases !== []) {
+                return $databases;
+            }
+        } catch (Throwable $e) {
+            $databases = [];
+        }
+        $names = [];
+        try {
+            $rows = $this->runRows('SELECT current_database() AS name');
+            foreach ($rows as $row) {
+                $name = (string) ($row['name'] ?? '');
+                if ($name !== '') {
+                    $names[] = $name;
+                }
+            }
+        } catch (Throwable $e) {
+            $names = [];
+        }
+        if ($this->currentDatabase !== '' && !in_array($this->currentDatabase, $names, true)) {
+            $names[] = $this->currentDatabase;
+        }
+        $fallback = [];
+        foreach ($names as $name) {
+            $fallback[] = ['name' => $name];
+        }
+        return $fallback;
+    }
+
+    /**
+     * @return array
+     */
+    public function listSchemas(): array
+    {
+        $rows = $this->runRows(
+            "SELECT nspname AS name FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' ORDER BY nspname"
+        );
+        $schemas = [];
+        foreach ($rows as $row) {
+            $schemas[] = (string) ($row['name'] ?? '');
+        }
+        return $schemas;
+    }
+
+    /**
+     * @return array
+     */
+    public function listTables(string $db, ?string $schema = null): array
+    {
+        $schemaName = $this->effectiveSchema($schema);
+        $rows = $this->runRows(
+            'SELECT c.relname AS name, '
+            . "CASE c.relkind WHEN 'v' THEN 'VIEW' ELSE 'BASE TABLE' END AS type, "
+            . 'COALESCE(c.reltuples, 0) AS rows_estimate, '
+            . 'pg_total_relation_size(c.oid) AS total_bytes '
+            . 'FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace '
+            . "WHERE n.nspname = ? AND c.relkind IN ('r', 'v', 'm', 'p') ORDER BY c.relname",
+            [$schemaName]
+        );
+        $tables = [];
+        foreach ($rows as $row) {
+            $tables[] = [
+                'name' => (string) ($row['name'] ?? ''),
+                'type' => (string) ($row['type'] ?? 'BASE TABLE'),
+                'rows_estimate' => isset($row['rows_estimate']) ? (string) $row['rows_estimate'] : '0',
+                'total_bytes' => isset($row['total_bytes']) ? (string) $row['total_bytes'] : '0',
+            ];
+        }
+        return $tables;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableColumns(string $db, string $table, ?string $schema = null): array
+    {
+        $schemaName = $this->effectiveSchema($schema);
+        $rows = $this->runRows(
+            'SELECT column_name AS name, data_type AS type, udt_name AS udt_name, is_nullable AS is_nullable, '
+            . 'column_default AS default_value, is_identity AS is_identity, ordinal_position AS position '
+            . 'FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position',
+            [$schemaName, $table]
+        );
+        $primary = $this->primaryKeyColumns($schemaName, $table);
+        $columns = [];
+        foreach ($rows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            $default = $row['default_value'] ?? null;
+            $columns[] = [
+                'name' => $name,
+                'type' => (string) ($row['type'] ?? ''),
+                'udt_name' => (string) ($row['udt_name'] ?? ''),
+                'nullable' => (string) ($row['is_nullable'] ?? 'YES') === 'YES',
+                'default' => $default === null ? null : (string) $default,
+                'primary_key' => in_array($name, $primary, true),
+                'auto_increment' => (string) ($row['is_identity'] ?? 'NO') === 'YES'
+                    || strpos((string) $default, 'nextval(') === 0,
+                'position' => isset($row['position']) ? (int) $row['position'] : 0,
+            ];
+        }
+        return $columns;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableIndexes(string $db, string $table, ?string $schema = null): array
+    {
+        $schemaName = $this->effectiveSchema($schema);
+        $indexRows = $this->runRows(
+            'SELECT idx.relname AS name, ix.indisunique AS is_unique, pg_get_indexdef(idx.oid) AS definition '
+            . 'FROM pg_index ix '
+            . 'JOIN pg_class idx ON idx.oid = ix.indexrelid '
+            . 'JOIN pg_class tbl ON tbl.oid = ix.indrelid '
+            . 'JOIN pg_namespace n ON n.oid = tbl.relnamespace '
+            . 'WHERE n.nspname = ? AND tbl.relname = ? ORDER BY idx.relname',
+            [$schemaName, $table]
+        );
+        $columnRows = $this->runRows(
+            'SELECT idx.relname AS index_name, att.attname AS column_name '
+            . 'FROM pg_index ix '
+            . 'JOIN pg_class idx ON idx.oid = ix.indexrelid '
+            . 'JOIN pg_class tbl ON tbl.oid = ix.indrelid '
+            . 'JOIN pg_namespace n ON n.oid = tbl.relnamespace '
+            . 'JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true '
+            . 'JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = k.attnum '
+            . 'WHERE n.nspname = ? AND tbl.relname = ? ORDER BY idx.relname, k.ord',
+            [$schemaName, $table]
+        );
+        $columnsByIndex = [];
+        foreach ($columnRows as $row) {
+            $columnsByIndex[(string) ($row['index_name'] ?? '')][] = (string) ($row['column_name'] ?? '');
+        }
+        $indexes = [];
+        foreach ($indexRows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            $isUnique = $row['is_unique'] ?? false;
+            $indexes[] = [
+                'name' => $name,
+                'unique' => $isUnique === true || $isUnique === 1 || $isUnique === '1' || $isUnique === 't',
+                'type' => 'btree',
+                'columns' => $columnsByIndex[$name] ?? [],
+                'definition' => isset($row['definition']) ? (string) $row['definition'] : '',
+            ];
+        }
+        return $indexes;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableForeignKeys(string $db, string $table, ?string $schema = null): array
+    {
+        $schemaName = $this->effectiveSchema($schema);
+        $rows = $this->runRows(
+            'SELECT tc.constraint_name AS name, kcu.column_name AS column_name, '
+            . 'ccu.table_name AS referenced_table, ccu.column_name AS referenced_column, '
+            . 'rc.update_rule AS on_update, rc.delete_rule AS on_delete '
+            . 'FROM information_schema.table_constraints tc '
+            . 'JOIN information_schema.key_column_usage kcu ON kcu.constraint_schema = tc.constraint_schema '
+            . 'AND kcu.constraint_name = tc.constraint_name AND kcu.table_name = tc.table_name '
+            . 'JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_schema = tc.constraint_schema '
+            . 'AND ccu.constraint_name = tc.constraint_name '
+            . 'JOIN information_schema.referential_constraints rc ON rc.constraint_schema = tc.constraint_schema '
+            . 'AND rc.constraint_name = tc.constraint_name '
+            . "WHERE tc.table_schema = ? AND tc.table_name = ? AND tc.constraint_type = 'FOREIGN KEY' "
+            . 'ORDER BY tc.constraint_name, kcu.ordinal_position',
+            [$schemaName, $table]
+        );
+        return $this->groupForeignKeyRows($rows);
+    }
+
+    public function getTableDdl(string $db, string $table, ?string $schema = null): string
+    {
+        $schemaName = $this->effectiveSchema($schema);
+        $qualified = SqlDialect::quoteStandardIdentifier($schemaName)
+            . '.' . SqlDialect::quoteStandardIdentifier($table);
+        $lines = [];
+        foreach ($this->getTableColumns($db, $table, $schema) as $column) {
+            $line = SqlDialect::quoteStandardIdentifier($column['name']) . ' ' . $column['type'];
+            if (!$column['nullable'] && !$column['primary_key']) {
+                $line .= ' NOT NULL';
+            }
+            if ($column['default'] !== null && $column['default'] !== '') {
+                $line .= ' DEFAULT ' . $column['default'];
+            }
+            $lines[] = $line;
+        }
+        $primary = $this->primaryKeyColumns($schemaName, $table);
+        if ($primary !== []) {
+            $quoted = [];
+            foreach ($primary as $pkColumn) {
+                $quoted[] = SqlDialect::quoteStandardIdentifier($pkColumn);
+            }
+            $lines[] = 'PRIMARY KEY (' . implode(', ', $quoted) . ')';
+        }
+        $ddl = 'CREATE TABLE ' . $qualified . ' (' . "\n" . '    ' . implode(",\n    ", $lines) . "\n" . ');';
+        foreach ($this->getTableIndexes($db, $table, $schema) as $index) {
+            if (($index['definition'] ?? '') !== '') {
+                $ddl .= "\n" . $index['definition'] . ';';
+            }
+        }
+        return $ddl;
+    }
+
+    protected function connectPdo(): PDO
+    {
+        if (!extension_loaded('pdo_pgsql')) {
+            throw new RuntimeException('pdo_pgsql extension is not loaded.');
+        }
+        $database = $this->currentDatabase;
+        if ($database === '') {
+            throw new InvalidArgumentException('PostgreSQL database name is required.');
+        }
+        $socket = $this->profileString(['socket', 'unix_socket']);
+        $host = $socket !== '' ? $socket : $this->profileString(['host'], '127.0.0.1');
+        if ($host !== '' && $host[0] === '/') {
+            $socket = $host;
+            $host = '';
+        }
+        $port = (int) $this->profileValue(['port'], 5432);
+        $parts = [];
+        if ($socket !== '') {
+            $parts[] = 'host=' . $socket;
+        } else {
+            $parts[] = 'host=' . $host;
+            $parts[] = 'port=' . $port;
+        }
+        $parts[] = 'dbname=' . $database;
+        $parts[] = 'sslmode=' . $this->sslMode();
+        $dsn = 'pgsql:' . implode(';', $parts);
+        $user = $this->profileString(['username', 'user']);
+        $password = $this->profileString(['password'], '');
+        $options = [
+            PDO::ATTR_EMULATE_PREPARES => false,
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_STRINGIFY_FETCHES => false,
+        ];
+        $pdo = new PDO($dsn, $user !== '' ? $user : null, $password !== '' ? $password : null, $options);
+        $schemaName = $this->currentSchema !== '' ? $this->currentSchema : 'public';
+        $pdo->query('SET search_path TO ' . SqlDialect::quoteStandardIdentifier($schemaName));
+        return $pdo;
+    }
+
+    protected function fetchServerVersion(PDO $pdo): string
+    {
+        $stmt = $pdo->query('SELECT version() AS version');
+        if ($stmt === false) {
+            return '';
+        }
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return is_array($row) && isset($row['version']) ? (string) $row['version'] : '';
+    }
+
+    protected function qualifiedTable(string $db, string $table, ?string $schema): string
+    {
+        $schemaName = $this->effectiveSchema($schema);
+        return SqlDialect::quoteStandardIdentifier($schemaName)
+            . '.' . SqlDialect::quoteStandardIdentifier($table);
+    }
+
+    protected function explainPrefix(): string
+    {
+        return 'EXPLAIN ';
+    }
+
+    protected function onQueryException(PDOException $e): void
+    {
+        $isAborted = (string) $e->getCode() === '25P02'
+            || strpos($e->getMessage(), 'current transaction is aborted') !== false;
+        if (!$isAborted || $this->pdo === null) {
+            return;
+        }
+        try {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+        } catch (Throwable $rollbackError) {
+            throw new RuntimeException(
+                'Failed to roll back aborted PostgreSQL transaction: ' . $rollbackError->getMessage(),
+                0,
+                $e
+            );
+        }
+    }
+
+    private function sslMode(): string
+    {
+        $mode = strtolower(trim($this->profileString(['sslmode', 'ssl_mode'])));
+        switch ($mode) {
+            case 'disable':
+            case 'allow':
+            case 'prefer':
+            case 'require':
+            case 'verify-ca':
+            case 'verify-full':
+                return $mode;
+            default:
+                return $this->profileBool(['ssl', 'use_ssl']) ? 'require' : 'prefer';
+        }
+    }
+
+    private function effectiveSchema(?string $schema): string
+    {
+        if ($schema !== null && $schema !== '') {
+            return $schema;
+        }
+        return $this->currentSchema !== '' ? $this->currentSchema : 'public';
+    }
+
+    /**
+     * @return string[]
+     */
+    private function primaryKeyColumns(string $schemaName, string $table): array
+    {
+        $rows = $this->runRows(
+            'SELECT kcu.column_name AS name '
+            . 'FROM information_schema.table_constraints tc '
+            . 'JOIN information_schema.key_column_usage kcu ON kcu.constraint_schema = tc.constraint_schema '
+            . 'AND kcu.constraint_name = tc.constraint_name AND kcu.table_name = tc.table_name '
+            . "WHERE tc.table_schema = ? AND tc.table_name = ? AND tc.constraint_type = 'PRIMARY KEY' "
+            . 'ORDER BY kcu.ordinal_position',
+            [$schemaName, $table]
+        );
+        $columns = [];
+        foreach ($rows as $row) {
+            $columns[] = (string) ($row['name'] ?? '');
+        }
+        return $columns;
+    }
+
+    /**
+     * @param array $rows flat FK rows with canonical aliases
+     * @return array grouped foreign keys
+     */
+    private function groupForeignKeyRows(array $rows): array
+    {
+        $grouped = [];
+        foreach ($rows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            if (!isset($grouped[$name])) {
+                $grouped[$name] = [
+                    'name' => $name,
+                    'columns' => [],
+                    'referenced_table' => (string) ($row['referenced_table'] ?? ''),
+                    'referenced_columns' => [],
+                    'on_update' => (string) ($row['on_update'] ?? ''),
+                    'on_delete' => (string) ($row['on_delete'] ?? ''),
+                ];
+            }
+            $grouped[$name]['columns'][] = (string) ($row['column_name'] ?? '');
+            $grouped[$name]['referenced_columns'][] = (string) ($row['referenced_column'] ?? '');
+        }
+        return array_values($grouped);
+    }
+
+    public function createTable(string $db, string $table, array $columns, array $options = [], ?string $schema = null): string
+    {
+        $pdo = $this->pdo();
+        $schemaName = $schema !== null && $schema !== '' ? $schema : $this->effectiveSchema($schema);
+        $sql = SqlDialect::buildCreateTableDdl(SqlDialect::ENGINE_POSTGRESQL, $table, $columns, $options, $schemaName);
+        $this->runPdoStatement($pdo, $sql);
+        if (!empty($options['indexes']) && is_array($options['indexes'])) {
+            foreach ($options['indexes'] as $idx) {
+                if (is_array($idx)) {
+                    $this->manageIndex($db, $table, array_merge(['action' => 'create'], $idx), $schemaName);
+                }
+            }
+        }
+        return $sql;
+    }
+
+    public function alterTable(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $pdo = $this->pdo();
+        $schemaName = $this->effectiveSchema($schema);
+        $qualified = SqlDialect::quoteQualifiedIdentifier([$schemaName, $table], SqlDialect::ENGINE_POSTGRESQL);
+        $stmts = [];
+        $op = (string) ($spec['op'] ?? '');
+        if ($op === 'add_column' && !empty($spec['column']) && is_array($spec['column'])) {
+            $col = $spec['column'];
+            $colName = SqlDialect::quoteIdentifier((string) ($col['name'] ?? ''), SqlDialect::ENGINE_POSTGRESQL);
+            $type = (string) ($col['type'] ?? 'TEXT');
+            $nullSql = (isset($col['nullable']) && !$col['nullable']) ? ' NOT NULL' : '';
+            $stmts[] = 'ALTER TABLE ' . $qualified . ' ADD COLUMN ' . $colName . ' ' . $type . $nullSql;
+        } elseif ($op === 'drop_column' && !empty($spec['column'])) {
+            $stmts[] = 'ALTER TABLE ' . $qualified . ' DROP COLUMN ' . SqlDialect::quoteIdentifier((string) $spec['column'], SqlDialect::ENGINE_POSTGRESQL);
+        } elseif ($op === 'rename_column' && !empty($spec['from']) && !empty($spec['to'])) {
+            $stmts[] = 'ALTER TABLE ' . $qualified . ' RENAME COLUMN '
+                . SqlDialect::quoteIdentifier((string) $spec['from'], SqlDialect::ENGINE_POSTGRESQL)
+                . ' TO ' . SqlDialect::quoteIdentifier((string) $spec['to'], SqlDialect::ENGINE_POSTGRESQL);
+        } elseif ($op === 'modify_column' && !empty($spec['column']) && is_array($spec['column'])) {
+            $col = $spec['column'];
+            $colName = SqlDialect::quoteIdentifier((string) ($col['name'] ?? ''), SqlDialect::ENGINE_POSTGRESQL);
+            if (!empty($col['type'])) {
+                $stmts[] = 'ALTER TABLE ' . $qualified . ' ALTER COLUMN ' . $colName . ' TYPE ' . (string) $col['type'];
+            }
+            if (array_key_exists('nullable', $col)) {
+                $stmts[] = 'ALTER TABLE ' . $qualified . ' ALTER COLUMN ' . $colName . ($col['nullable'] ? ' DROP NOT NULL' : ' SET NOT NULL');
+            }
+        }
+        if ($stmts === []) {
+            throw new InvalidArgumentException('Unsupported PostgreSQL alter operation.');
+        }
+        $pdo->beginTransaction();
+        try {
+            foreach ($stmts as $sql) {
+                $this->runPdoStatement($pdo, $sql);
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+        return implode(";\n", $stmts);
+    }
+
+    public function manageIndex(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $pdo = $this->pdo();
+        $schemaName = $this->effectiveSchema($schema);
+        $qualified = SqlDialect::quoteQualifiedIdentifier([$schemaName, $table], SqlDialect::ENGINE_POSTGRESQL);
+        $action = strtolower((string) ($spec['action'] ?? 'create'));
+        $name = trim((string) ($spec['name'] ?? ''));
+        if ($action === 'drop') {
+            if ($name === '') {
+                throw new InvalidArgumentException('Index name is required to drop.');
+            }
+            $sql = 'DROP INDEX ' . SqlDialect::quoteQualifiedIdentifier([$schemaName, $name], SqlDialect::ENGINE_POSTGRESQL);
+            $this->runPdoStatement($pdo, $sql);
+            return $sql;
+        }
+        $cols = isset($spec['columns']) && is_array($spec['columns']) ? $spec['columns'] : [];
+        if ($cols === []) {
+            throw new InvalidArgumentException('At least one column is required for index.');
+        }
+        $type = strtoupper(trim((string) ($spec['type'] ?? 'INDEX')));
+        $colParts = [];
+        $colNames = [];
+        foreach ($cols as $c) {
+            $cName = is_array($c) ? (string) ($c['column'] ?? '') : (string) $c;
+            $colNames[] = $cName;
+            $dir = is_array($c) && strtoupper((string) ($c['direction'] ?? 'ASC')) === 'DESC' ? ' DESC' : '';
+            $colParts[] = SqlDialect::quoteIdentifier($cName, SqlDialect::ENGINE_POSTGRESQL) . $dir;
+        }
+        if ($type === 'PRIMARY') {
+            $sql = 'ALTER TABLE ' . $qualified . ' ADD PRIMARY KEY (' . implode(', ', $colParts) . ')';
+        } else {
+            $idxName = $name !== '' ? $name : 'idx_' . $table . '_' . implode('_', $colNames);
+            $uniq = $type === 'UNIQUE' ? 'UNIQUE ' : '';
+            $sql = 'CREATE ' . $uniq . 'INDEX ' . SqlDialect::quoteIdentifier($idxName, SqlDialect::ENGINE_POSTGRESQL)
+                . ' ON ' . $qualified . ' (' . implode(', ', $colParts) . ')';
+        }
+        $this->runPdoStatement($pdo, $sql);
+        return $sql;
+    }
+
+    public function manageForeignKey(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $pdo = $this->pdo();
+        $schemaName = $this->effectiveSchema($schema);
+        $qualified = SqlDialect::quoteQualifiedIdentifier([$schemaName, $table], SqlDialect::ENGINE_POSTGRESQL);
+        $action = strtolower((string) ($spec['action'] ?? 'create'));
+        $name = trim((string) ($spec['name'] ?? ''));
+        if ($action === 'drop') {
+            if ($name === '') {
+                throw new InvalidArgumentException('Constraint name is required to drop.');
+            }
+            $sql = 'ALTER TABLE ' . $qualified . ' DROP CONSTRAINT ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_POSTGRESQL);
+            $this->runPdoStatement($pdo, $sql);
+            return $sql;
+        }
+        $col = (string) ($spec['column'] ?? '');
+        $refTable = (string) ($spec['ref_table'] ?? '');
+        $refCol = (string) ($spec['ref_column'] ?? '');
+        if ($col === '' || $refTable === '' || $refCol === '') {
+            throw new InvalidArgumentException('Foreign key requires column, ref_table, and ref_column.');
+        }
+        $fkName = $name !== '' ? $name : 'fk_' . $table . '_' . $col;
+        $onDel = SqlDialect::normalizeFkAction((string) ($spec['on_delete'] ?? 'RESTRICT'));
+        $onUpd = SqlDialect::normalizeFkAction((string) ($spec['on_update'] ?? 'RESTRICT'));
+        $sql = 'ALTER TABLE ' . $qualified . ' ADD CONSTRAINT ' . SqlDialect::quoteIdentifier($fkName, SqlDialect::ENGINE_POSTGRESQL)
+            . ' FOREIGN KEY (' . SqlDialect::quoteIdentifier($col, SqlDialect::ENGINE_POSTGRESQL) . ')'
+            . ' REFERENCES ' . SqlDialect::quoteQualifiedIdentifier([$schemaName, $refTable], SqlDialect::ENGINE_POSTGRESQL)
+            . ' (' . SqlDialect::quoteIdentifier($refCol, SqlDialect::ENGINE_POSTGRESQL) . ')'
+            . ' ON DELETE ' . $onDel . ' ON UPDATE ' . $onUpd;
+        $this->runPdoStatement($pdo, $sql);
+        return $sql;
+    }
+
+    public function createDatabase(string $name, array $options = []): void
+    {
+        $pdo = $this->pdo();
+        $sql = 'CREATE DATABASE ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_POSTGRESQL);
+        if (!empty($options['encoding']) && preg_match('/^[A-Za-z0-9_\-]+$/', (string) $options['encoding']) === 1) {
+            $sql .= " ENCODING '" . (string) $options['encoding'] . "'";
+        }
+        if (!empty($options['template']) && preg_match('/^[A-Za-z0-9_]+$/', (string) $options['template']) === 1) {
+            $sql .= ' TEMPLATE ' . SqlDialect::quoteIdentifier((string) $options['template'], SqlDialect::ENGINE_POSTGRESQL);
+        }
+        $this->runPdoStatement($pdo, $sql);
+    }
+
+    public function dropDatabase(string $name): void
+    {
+        $pdo = $this->pdo();
+        $this->runPdoStatement($pdo, 'DROP DATABASE ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_POSTGRESQL));
+    }
+
+    public function tableOperation(string $db, string $table, string $op, array $options = [], ?string $schema = null): array
+    {
+        $pdo = $this->pdo();
+        $schemaName = $this->effectiveSchema($schema);
+        $qualified = SqlDialect::quoteQualifiedIdentifier([$schemaName, $table], SqlDialect::ENGINE_POSTGRESQL);
+        switch (strtolower($op)) {
+            case 'analyze':
+                $this->runPdoStatement($pdo, 'ANALYZE ' . $qualified);
+                return ['ok' => true, 'message' => 'Analyzed ' . $table];
+            case 'vacuum':
+                $this->runPdoStatement($pdo, 'VACUUM ' . $qualified);
+                return ['ok' => true, 'message' => 'Vacuumed ' . $table];
+            case 'truncate':
+                $this->runPdoStatement($pdo, 'TRUNCATE TABLE ' . $qualified);
+                return ['ok' => true, 'message' => 'Truncated ' . $table];
+            case 'drop':
+                $this->runPdoStatement($pdo, 'DROP TABLE ' . $qualified);
+                return ['ok' => true, 'message' => 'Dropped ' . $table];
+            case 'rename':
+                $newName = trim((string) ($options['new_name'] ?? ''));
+                $this->runPdoStatement($pdo, 'ALTER TABLE ' . $qualified . ' RENAME TO ' . SqlDialect::quoteIdentifier($newName, SqlDialect::ENGINE_POSTGRESQL));
+                return ['ok' => true, 'message' => 'Renamed to ' . $newName];
+            case 'copy':
+                $newName = trim((string) ($options['new_name'] ?? ''));
+                $withData = !empty($options['with_data']);
+                $target = SqlDialect::quoteQualifiedIdentifier([$schemaName, $newName], SqlDialect::ENGINE_POSTGRESQL);
+                $this->runPdoStatement($pdo, 'CREATE TABLE ' . $target . ' AS TABLE ' . $qualified . ($withData ? '' : ' WITH NO DATA'));
+                return ['ok' => true, 'message' => 'Copied to ' . $newName];
+            default:
+                throw new InvalidArgumentException('Unsupported PostgreSQL table operation: ' . $op);
+        }
+    }
+}
+
+/**
+ * SQLite driver (`pdo_sqlite`): every file path is resolved through
+ * PathGuard, foreign keys are enforced per connection, and metadata comes
+ * from `sqlite_master` plus PRAGMA introspection.
+ */
+final class SqliteDriver extends PdoDriverBase
+{
+    private string $resolvedPath;
+    private string $displayName;
+    private PathGuard $guard;
+
+    /**
+     * @param array $profile
+     */
+    public function __construct(array $profile, ?PathGuard $guard = null)
+    {
+        parent::__construct($profile);
+        if ($guard === null) {
+            throw new InvalidArgumentException('SQLite connections require a PathGuard.');
+        }
+        $this->guard = $guard;
+        if (getenv('DATADOCK_SQLITE_ENABLED') === '0') {
+            throw new RuntimeException('SQLite support is disabled by DATADOCK_SQLITE_ENABLED=0.');
+        }
+        $candidate = $this->profileString(['database', 'db', 'path', 'file']);
+        if ($candidate === '') {
+            throw new InvalidArgumentException('SQLite database path is required.');
+        }
+        if ($candidate === ':memory:') {
+            $this->resolvedPath = ':memory:';
+            $this->displayName = ':memory:';
+        } else {
+            $this->resolvedPath = $guard->resolveTarget($candidate);
+            $this->displayName = basename($this->resolvedPath);
+        }
+        $this->currentDatabase = $this->displayName;
+        $this->currentSchema = 'main';
+    }
+
+    public function getEngine(): string
+    {
+        return SqlDialect::ENGINE_SQLITE;
+    }
+
+    public function getDatabasePath(): string
+    {
+        return $this->resolvedPath;
+    }
+
+    /**
+     * Maps a PHP value (or __blob marker) to its SQLite storage class,
+     * mirroring `typeof(col)`: null, integer, real, text, blob.
+     *
+     * @param mixed $value
+     */
+    public static function storageTypeOf($value): string
+    {
+        if ($value === null) {
+            return 'null';
+        }
+        if (is_int($value) || is_bool($value)) {
+            return 'integer';
+        }
+        if (is_float($value)) {
+            return 'real';
+        }
+        if (is_array($value) && array_key_exists('__blob', $value)) {
+            return 'blob';
+        }
+        if (is_string($value)) {
+            return 'text';
+        }
+        throw new InvalidArgumentException('Unsupported value for SQLite storage type detection.');
+    }
+
+    /**
+     * @return array
+     */
+    public function getCapabilities(): array
+    {
+        $journalMode = '';
+        try {
+            $rows = $this->runRows('PRAGMA journal_mode');
+            if ($rows !== [] && isset($rows[0]['journal_mode'])) {
+                $journalMode = (string) $rows[0]['journal_mode'];
+            }
+        } catch (Throwable $e) {
+            $journalMode = '';
+        }
+        return [
+            'engine' => $this->getEngine(),
+            'server_version' => $this->getServerVersion(),
+            'supports_schemas' => false,
+            'supports_views' => true,
+            'supports_triggers' => true,
+            'supports_foreign_keys' => true,
+            'foreign_keys_enforced' => true,
+            'journal_mode' => $journalMode,
+            'database_path' => $this->resolvedPath,
+        ];
+    }
+
+    public function selectDatabase(string $db, ?string $schema = null): void
+    {
+        $this->assertMainSchema($schema);
+        if ($db !== '') {
+            $this->currentDatabase = $db;
+        }
+    }
+
+    /**
+     * @return array
+     */
+    public function listDatabases(): array
+    {
+        return [['name' => $this->displayName, 'path' => $this->resolvedPath]];
+    }
+
+    /**
+     * @return array
+     */
+    public function listSchemas(): array
+    {
+        return ['main'];
+    }
+
+    /**
+     * @return array
+     */
+    public function listTables(string $db, ?string $schema = null): array
+    {
+        $this->assertMainSchema($schema);
+        $rows = $this->runRows(
+            "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        );
+        $tables = [];
+        foreach ($rows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            $countRows = $this->runRows('SELECT COUNT(*) AS total_count FROM ' . $this->quoteIdentifier($name));
+            $estimate = '0';
+            if ($countRows !== [] && isset($countRows[0]['total_count'])) {
+                $estimate = (string) $countRows[0]['total_count'];
+            }
+            $tables[] = [
+                'name' => $name,
+                'type' => (string) ($row['type'] ?? '') === 'view' ? 'VIEW' : 'BASE TABLE',
+                'rows_estimate' => $estimate,
+                'sql' => isset($row['sql']) ? (string) $row['sql'] : '',
+            ];
+        }
+        return $tables;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableColumns(string $db, string $table, ?string $schema = null): array
+    {
+        $this->assertMainSchema($schema);
+        $rows = $this->runRows('PRAGMA table_info(' . $this->quoteIdentifier($table) . ')');
+        $pkCount = 0;
+        foreach ($rows as $row) {
+            if ((int) ($row['pk'] ?? 0) > 0) {
+                $pkCount++;
+            }
+        }
+        $columns = [];
+        foreach ($rows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            $type = (string) ($row['type'] ?? '');
+            $pk = (int) ($row['pk'] ?? 0);
+            $default = $row['dflt_value'] ?? null;
+            $columns[] = [
+                'name' => $name,
+                'type' => $type,
+                'nullable' => (int) ($row['notnull'] ?? 0) === 0,
+                'default' => $default === null ? null : (string) $default,
+                'primary_key' => $pk > 0,
+                'auto_increment' => $pk === 1 && $pkCount === 1 && strtoupper(trim($type)) === 'INTEGER',
+                'position' => isset($row['cid']) ? (int) $row['cid'] : 0,
+            ];
+        }
+        return $columns;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableIndexes(string $db, string $table, ?string $schema = null): array
+    {
+        $this->assertMainSchema($schema);
+        $indexRows = $this->runRows('PRAGMA index_list(' . $this->quoteIdentifier($table) . ')');
+        $indexes = [];
+        foreach ($indexRows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            $columnRows = $this->runRows('PRAGMA index_info(' . $this->quoteIdentifier($name) . ')');
+            $columns = [];
+            foreach ($columnRows as $columnRow) {
+                $columns[] = (string) ($columnRow['name'] ?? '');
+            }
+            $indexes[] = [
+                'name' => $name,
+                'unique' => (int) ($row['unique'] ?? 0) === 1,
+                'type' => (string) ($row['origin'] ?? ''),
+                'columns' => $columns,
+            ];
+        }
+        return $indexes;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableForeignKeys(string $db, string $table, ?string $schema = null): array
+    {
+        $this->assertMainSchema($schema);
+        $rows = $this->runRows('PRAGMA foreign_key_list(' . $this->quoteIdentifier($table) . ')');
+        $grouped = [];
+        foreach ($rows as $row) {
+            $id = (string) ($row['id'] ?? '');
+            if (!isset($grouped[$id])) {
+                $grouped[$id] = [
+                    'name' => '',
+                    'columns' => [],
+                    'referenced_table' => (string) ($row['table'] ?? ''),
+                    'referenced_columns' => [],
+                    'on_update' => (string) ($row['on_update'] ?? ''),
+                    'on_delete' => (string) ($row['on_delete'] ?? ''),
+                ];
+            }
+            $grouped[$id]['columns'][] = (string) ($row['from'] ?? '');
+            $to = $row['to'] ?? null;
+            $grouped[$id]['referenced_columns'][] = $to === null ? '' : (string) $to;
+        }
+        return array_values($grouped);
+    }
+
+    public function getTableDdl(string $db, string $table, ?string $schema = null): string
+    {
+        $this->assertMainSchema($schema);
+        $rows = $this->runRows(
+            "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? LIMIT 1",
+            [$table]
+        );
+        if ($rows === [] || !isset($rows[0]['sql'])) {
+            throw new InvalidArgumentException('Table not found: ' . $table);
+        }
+        return (string) $rows[0]['sql'];
+    }
+
+    protected function connectPdo(): PDO
+    {
+        if (!extension_loaded('pdo_sqlite')) {
+            throw new RuntimeException('pdo_sqlite extension is not loaded.');
+        }
+        $options = [
+            PDO::ATTR_EMULATE_PREPARES => false,
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_STRINGIFY_FETCHES => false,
+        ];
+        $pdo = new PDO('sqlite:' . $this->resolvedPath, null, null, $options);
+        $pdo->setAttribute(PDO::ATTR_TIMEOUT, 5);
+        $pdo->query('PRAGMA busy_timeout = 5000');
+        $pdo->query('PRAGMA foreign_keys = ON');
+        if ($this->resolvedPath !== ':memory:') {
+            $pdo->query('PRAGMA journal_mode = WAL');
+        }
+        return $pdo;
+    }
+
+    protected function fetchServerVersion(PDO $pdo): string
+    {
+        $stmt = $pdo->query('SELECT sqlite_version() AS version');
+        if ($stmt === false) {
+            return '';
+        }
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return is_array($row) && isset($row['version']) ? (string) $row['version'] : '';
+    }
+
+    protected function qualifiedTable(string $db, string $table, ?string $schema): string
+    {
+        $this->assertMainSchema($schema);
+        return $this->quoteIdentifier($table);
+    }
+
+    protected function explainPrefix(): string
+    {
+        return 'EXPLAIN QUERY PLAN ';
+    }
+
+    private function assertMainSchema(?string $schema): void
+    {
+        if ($schema !== null && $schema !== '' && $schema !== 'main') {
+            throw new InvalidArgumentException('SQLite only supports the main schema.');
+        }
+    }
+
+    public function createTable(string $db, string $table, array $columns, array $options = [], ?string $schema = null): string
+    {
+        $this->assertMainSchema($schema);
+        $pdo = $this->pdo();
+        $sql = SqlDialect::buildCreateTableDdl(SqlDialect::ENGINE_SQLITE, $table, $columns, $options, null);
+        $this->runPdoStatement($pdo, $sql);
+        if (!empty($options['indexes']) && is_array($options['indexes'])) {
+            foreach ($options['indexes'] as $idx) {
+                if (is_array($idx)) {
+                    $this->manageIndex($db, $table, array_merge(['action' => 'create'], $idx), null);
+                }
+            }
+        }
+        return $sql;
+    }
+
+    public function alterTable(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $this->assertMainSchema($schema);
+        $pdo = $this->pdo();
+        $op = (string) ($spec['op'] ?? '');
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_SQLITE);
+
+        if ($op === 'add_column' && !empty($spec['column']) && is_array($spec['column']) && empty($spec['force_swap'])) {
+            $col = $spec['column'];
+            $colName = SqlDialect::quoteIdentifier((string) ($col['name'] ?? ''), SqlDialect::ENGINE_SQLITE);
+            $type = (string) ($col['type'] ?? 'TEXT');
+            $sql = 'ALTER TABLE ' . $qTable . ' ADD COLUMN ' . $colName . ' ' . $type;
+            if (array_key_exists('default', $col) && $col['default'] !== null && $col['default'] !== '') {
+                $def = (string) $col['default'];
+                $sql .= is_numeric($def) || strtoupper($def) === 'NULL'
+                    ? ' DEFAULT ' . $def
+                    : " DEFAULT '" . str_replace("'", "''", $def) . "'";
+            }
+            $this->runPdoStatement($pdo, $sql);
+            return $sql;
+        }
+
+        if ($op === 'rename_column' && !empty($spec['from']) && !empty($spec['to'])) {
+            $sql = 'ALTER TABLE ' . $qTable . ' RENAME COLUMN '
+                . SqlDialect::quoteIdentifier((string) $spec['from'], SqlDialect::ENGINE_SQLITE)
+                . ' TO ' . SqlDialect::quoteIdentifier((string) $spec['to'], SqlDialect::ENGINE_SQLITE);
+            $this->runPdoStatement($pdo, $sql);
+            return $sql;
+        }
+
+        if ($op === 'rebuild' || $op === 'modify_column' || $op === 'drop_column' || !empty($spec['columns'])) {
+            $newColumns = isset($spec['columns']) && is_array($spec['columns']) ? $spec['columns'] : [];
+            if ($newColumns === []) {
+                throw new InvalidArgumentException('Full column list is required for SQLite table swap.');
+            }
+            $options = isset($spec['options']) && is_array($spec['options']) ? $spec['options'] : [];
+            if (!isset($options['foreign_keys'])) {
+                $fks = $this->getTableForeignKeys($db, $table, null);
+                $fkList = [];
+                foreach ($fks as $fk) {
+                    $normalizedFk = $this->normalizeFkSpec($fk);
+                    if ($normalizedFk !== null) {
+                        $fkList[] = $normalizedFk;
+                    }
+                }
+                $options['foreign_keys'] = $fkList;
+            }
+            return $this->executeSqliteTwelveStepSwap($pdo, $db, $table, $newColumns, $options, $spec);
+        }
+
+        throw new InvalidArgumentException('Unsupported SQLite alter operation.');
+    }
+
+    /**
+     * Full 12-step SQLite transactional table-swap:
+     * 1. Read dependent indexes, triggers, views
+     * 2. PRAGMA foreign_keys = OFF
+     * 3. BEGIN IMMEDIATE
+     * 4. CREATE TABLE __dd_tmp_<table>
+     * 5. INSERT INTO __dd_tmp_<table> SELECT ... FROM <table>
+     * 6. DROP TABLE <table>
+     * 7. ALTER TABLE __dd_tmp_<table> RENAME TO <table>
+     * 8. Recreate indexes, triggers, views
+     * 9. PRAGMA foreign_key_check
+     * 10. COMMIT
+     * 11. PRAGMA foreign_keys = ON
+     */
+    private function executeSqliteTwelveStepSwap(PDO $pdo, string $db, string $table, array $newColumns, array $options, array $spec = []): string
+    {
+        $existingCols = $this->getTableColumns($db, $table, null);
+        $existingColNames = [];
+        foreach ($existingCols as $ec) {
+            $existingColNames[] = (string) $ec['name'];
+        }
+
+        $renameMap = isset($spec['rename_map']) && is_array($spec['rename_map']) ? $spec['rename_map'] : [];
+        $selectExprs = [];
+        $insertCols = [];
+        foreach ($newColumns as $nc) {
+            $newName = (string) ($nc['name'] ?? '');
+            $oldName = isset($renameMap[$newName]) ? (string) $renameMap[$newName] : $newName;
+            if (in_array($oldName, $existingColNames, true)) {
+                $insertCols[] = SqlDialect::quoteIdentifier($newName, SqlDialect::ENGINE_SQLITE);
+                $selectExprs[] = SqlDialect::quoteIdentifier($oldName, SqlDialect::ENGINE_SQLITE);
+            }
+        }
+
+        $depStmt = $pdo->prepare(
+            "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND ("
+            . "(tbl_name = :t AND type IN ('index', 'trigger')) "
+            . "OR (type = 'view' AND sql LIKE :vpat)"
+            . ")"
+        );
+        $depStmt->execute([':t' => $table, ':vpat' => '%' . $table . '%']);
+        $dependents = $depStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $tmpTable = '__dd_tmp_' . $table . '_' . substr(bin2hex(random_bytes(3)), 0, 6);
+        $createTmpSql = SqlDialect::buildCreateTableDdl(SqlDialect::ENGINE_SQLITE, $tmpTable, $newColumns, $options, null);
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_SQLITE);
+        $qTmp = SqlDialect::quoteIdentifier($tmpTable, SqlDialect::ENGINE_SQLITE);
+
+        $this->runPdoStatement($pdo, 'PRAGMA foreign_keys = OFF');
+        $this->runPdoStatement($pdo, 'BEGIN IMMEDIATE');
+        try {
+            $this->runPdoStatement($pdo, $createTmpSql);
+            if ($insertCols !== []) {
+                $this->runPdoStatement(
+                    $pdo,
+                    'INSERT INTO ' . $qTmp . ' (' . implode(', ', $insertCols) . ') '
+                    . 'SELECT ' . implode(', ', $selectExprs) . ' FROM ' . $qTable
+                );
+            }
+            $this->runPdoStatement($pdo, 'DROP TABLE ' . $qTable);
+            $this->runPdoStatement($pdo, 'ALTER TABLE ' . $qTmp . ' RENAME TO ' . $qTable);
+
+            foreach ($dependents as $dep) {
+                $depType = strtolower((string) ($dep['type'] ?? ''));
+                $depName = (string) ($dep['name'] ?? '');
+                $depSql = (string) ($dep['sql'] ?? '');
+                if ($depSql === '' || strpos($depName, 'sqlite_autoindex_') === 0) {
+                    continue;
+                }
+                if ($depType === 'view') {
+                    $this->runPdoStatement($pdo, 'DROP VIEW IF EXISTS ' . SqlDialect::quoteIdentifier($depName, SqlDialect::ENGINE_SQLITE));
+                }
+                try {
+                    $this->runPdoStatement($pdo, $depSql);
+                } catch (Throwable $depErr) {
+                    // Only rethrow if not a dropped-column index; callers expect explicit failure on broken triggers/views
+                    throw $depErr;
+                }
+            }
+
+            $fkCheck = $pdo->query('PRAGMA foreign_key_check')->fetchAll(PDO::FETCH_ASSOC);
+            if ($fkCheck !== []) {
+                throw new RuntimeException('Foreign key integrity check failed after SQLite table swap.');
+            }
+            $this->runPdoStatement($pdo, 'COMMIT');
+        } catch (Throwable $e) {
+            try {
+                $this->runPdoStatement($pdo, 'ROLLBACK');
+            } catch (Throwable $ignored) {
+            }
+            $this->runPdoStatement($pdo, 'PRAGMA foreign_keys = ON');
+            throw $e;
+        }
+        $this->runPdoStatement($pdo, 'PRAGMA foreign_keys = ON');
+        return $this->getTableDdl($db, $table, null);
+    }
+
+    public function manageIndex(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $this->assertMainSchema($schema);
+        $pdo = $this->pdo();
+        $action = strtolower((string) ($spec['action'] ?? 'create'));
+        $name = trim((string) ($spec['name'] ?? ''));
+        if ($action === 'drop') {
+            if ($name === '') {
+                throw new InvalidArgumentException('Index name is required to drop.');
+            }
+            $sql = 'DROP INDEX ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_SQLITE);
+            $this->runPdoStatement($pdo, $sql);
+            return $sql;
+        }
+        $cols = isset($spec['columns']) && is_array($spec['columns']) ? $spec['columns'] : [];
+        if ($cols === []) {
+            throw new InvalidArgumentException('At least one column is required for index.');
+        }
+        $type = strtoupper(trim((string) ($spec['type'] ?? 'INDEX')));
+        $colParts = [];
+        $colNames = [];
+        foreach ($cols as $c) {
+            $cName = is_array($c) ? (string) ($c['column'] ?? '') : (string) $c;
+            $dir = is_array($c) && strtoupper((string) ($c['direction'] ?? 'ASC')) === 'DESC' ? ' DESC' : '';
+            $colParts[] = SqlDialect::quoteIdentifier($cName, SqlDialect::ENGINE_SQLITE) . $dir;
+            $colNames[] = $cName;
+        }
+        $idxName = $name !== '' ? $name : 'idx_' . $table . '_' . implode('_', $colNames);
+        $uniq = $type === 'UNIQUE' ? 'UNIQUE ' : '';
+        $sql = 'CREATE ' . $uniq . 'INDEX ' . SqlDialect::quoteIdentifier($idxName, SqlDialect::ENGINE_SQLITE)
+            . ' ON ' . SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_SQLITE)
+            . ' (' . implode(', ', $colParts) . ')';
+        $this->runPdoStatement($pdo, $sql);
+        return $sql;
+    }
+
+    public function manageForeignKey(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $this->assertMainSchema($schema);
+        $pdo = $this->pdo();
+        $action = strtolower((string) ($spec['action'] ?? 'create'));
+        $cols = $this->getTableColumns($db, $table, null);
+        $fks = $this->getTableForeignKeys($db, $table, null);
+        $dropCol = !empty($spec['columns']) && is_array($spec['columns'])
+            ? (string) $spec['columns'][0]
+            : (string) ($spec['column'] ?? '');
+        $fkList = [];
+        foreach ($fks as $fk) {
+            $normalizedFk = $this->normalizeFkSpec($fk);
+            if ($normalizedFk === null) {
+                continue;
+            }
+            if ($action === 'drop' && $normalizedFk['column'] === $dropCol) {
+                continue;
+            }
+            $fkList[] = $normalizedFk;
+        }
+        if ($action !== 'drop') {
+            $addedFk = $this->normalizeFkSpec($spec);
+            if ($addedFk === null) {
+                throw new InvalidArgumentException('Foreign key column, referenced table, and referenced column are required.');
+            }
+            $fkList[] = $addedFk;
+        }
+        return $this->executeSqliteTwelveStepSwap($pdo, $db, $table, $cols, ['foreign_keys' => $fkList]);
+    }
+
+    /**
+     * @param array $fk
+     * @return ?array
+     */
+    private function normalizeFkSpec(array $fk): ?array
+    {
+        $fkCol = !empty($fk['columns']) && is_array($fk['columns'])
+            ? (string) $fk['columns'][0]
+            : (string) ($fk['column'] ?? '');
+        $fkRefTable = (string) ($fk['referenced_table'] ?? $fk['ref_table'] ?? '');
+        $fkRefCol = !empty($fk['referenced_columns']) && is_array($fk['referenced_columns'])
+            ? (string) $fk['referenced_columns'][0]
+            : (string) ($fk['ref_column'] ?? '');
+        if ($fkCol === '' || $fkRefTable === '' || $fkRefCol === '') {
+            return null;
+        }
+        return [
+            'column' => $fkCol,
+            'ref_table' => $fkRefTable,
+            'ref_column' => $fkRefCol,
+            'on_delete' => (string) ($fk['on_delete'] ?? 'RESTRICT'),
+            'on_update' => (string) ($fk['on_update'] ?? 'RESTRICT'),
+        ];
+    }
+
+    public function createDatabase(string $name, array $options = []): void
+    {
+        $clean = basename($name);
+        if (!preg_match('/\.(sqlite|sqlite3|db)$/i', $clean)) {
+            $clean .= '.sqlite';
+        }
+        $target = $this->guard->resolveTarget($this->guard->getRootDir() . DIRECTORY_SEPARATOR . $clean);
+        if (file_exists($target)) {
+            throw new InvalidArgumentException('SQLite database file already exists.');
+        }
+        $created = new PDO('sqlite:' . $target);
+        $created = null;
+    }
+
+    public function dropDatabase(string $name): void
+    {
+        $target = $this->guard->resolveExisting($this->guard->getRootDir() . DIRECTORY_SEPARATOR . ltrim($name, '/\\'));
+        if ($target === $this->resolvedPath) {
+            $this->close();
+        }
+        if (!@unlink($target)) {
+            throw new RuntimeException('Unable to delete SQLite database file.');
+        }
+    }
+
+    public function tableOperation(string $db, string $table, string $op, array $options = [], ?string $schema = null): array
+    {
+        $this->assertMainSchema($schema);
+        $pdo = $this->pdo();
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_SQLITE);
+        switch (strtolower($op)) {
+            case 'analyze':
+                $this->runPdoStatement($pdo, 'ANALYZE ' . $qTable);
+                return ['ok' => true, 'message' => 'Analyzed ' . $table];
+            case 'vacuum':
+                $this->runPdoStatement($pdo, 'VACUUM');
+                return ['ok' => true, 'message' => 'Vacuumed SQLite database'];
+            case 'check':
+                $res = $pdo->query('PRAGMA integrity_check')->fetchColumn();
+                return ['ok' => true, 'message' => 'Integrity check: ' . (string) $res];
+            case 'truncate':
+                $this->runPdoStatement($pdo, 'DELETE FROM ' . $qTable);
+                return ['ok' => true, 'message' => 'Truncated ' . $table];
+            case 'drop':
+                $this->runPdoStatement($pdo, 'DROP TABLE ' . $qTable);
+                return ['ok' => true, 'message' => 'Dropped ' . $table];
+            case 'rename':
+                $newName = trim((string) ($options['new_name'] ?? ''));
+                $this->runPdoStatement($pdo, 'ALTER TABLE ' . $qTable . ' RENAME TO ' . SqlDialect::quoteIdentifier($newName, SqlDialect::ENGINE_SQLITE));
+                return ['ok' => true, 'message' => 'Renamed to ' . $newName];
+            case 'copy':
+                $newName = trim((string) ($options['new_name'] ?? ''));
+                $withData = !empty($options['with_data']);
+                $qNew = SqlDialect::quoteIdentifier($newName, SqlDialect::ENGINE_SQLITE);
+                $ddl = $this->getTableDdl($db, $table, null);
+                $replacedDdl = preg_replace('/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"[^"]+"|`[^`]+`|\S+)/i', 'CREATE TABLE ' . $qNew, $ddl, 1);
+                if (!is_string($replacedDdl) || $replacedDdl === '') {
+                    throw new RuntimeException('Unable to clone table DDL.');
+                }
+                $this->runPdoStatement($pdo, $replacedDdl);
+                if ($withData) {
+                    $this->runPdoStatement($pdo, 'INSERT INTO ' . $qNew . ' SELECT * FROM ' . $qTable);
+                }
+                return ['ok' => true, 'message' => 'Copied to ' . $newName];
+            default:
+                throw new InvalidArgumentException('Unsupported SQLite table operation: ' . $op);
+        }
+    }
+}
+
+/**
+ * MySQL/MariaDB driver: `mysqli` primary, `pdo_mysql` fallback. Enforces
+ * utf8mb4 and strict reporting, scopes metadata to information_schema with
+ * TABLE_SCHEMA = ?, and degrades SHOW DATABASES gracefully for restricted
+ * shared-hosting/Aura Panel accounts.
+ */
+final class MySqlDriver implements DatabaseDriverInterface
+{
+    /** @var array */
+    private array $profile;
+
+    private ?mysqli $mysqli = null;
+    private ?PDO $pdo = null;
+    private string $mode = '';
+    private string $currentDatabase = '';
+    private ?string $serverVersion = null;
+    private ?bool $isMariaDb = null;
+
+    /**
+     * @param array $profile
+     */
+    public function __construct(array $profile)
+    {
+        $this->profile = $profile;
+        $this->currentDatabase = $this->profileString(['database', 'db']);
+    }
+
+    public function getEngine(): string
+    {
+        return SqlDialect::ENGINE_MYSQL;
+    }
+
+    public function connect(): void
+    {
+        if ($this->mysqli !== null || $this->pdo !== null) {
+            return;
+        }
+        if (extension_loaded('mysqli')) {
+            $this->connectMysqli();
+            return;
+        }
+        if (extension_loaded('pdo_mysql')) {
+            $this->connectPdoMysql();
+            return;
+        }
+        throw new RuntimeException('MySQL driver unavailable: neither mysqli nor pdo_mysql is loaded.');
+    }
+
+    public function close(): void
+    {
+        if ($this->mysqli !== null) {
+            $this->mysqli->close();
+            $this->mysqli = null;
+        }
+        $this->pdo = null;
+        $this->mode = '';
+        $this->serverVersion = null;
+        $this->isMariaDb = null;
+    }
+
+    public function getServerVersion(): string
+    {
+        if ($this->serverVersion !== null) {
+            return $this->serverVersion;
+        }
+        $rows = $this->runRows('SELECT VERSION() AS version');
+        $version = $rows !== [] && isset($rows[0]['version']) ? (string) $rows[0]['version'] : '';
+        if ($version === '') {
+            throw new RuntimeException('Unable to determine MySQL server version.');
+        }
+        $this->serverVersion = $version;
+        return $version;
+    }
+
+    /**
+     * @return array
+     */
+    public function getCapabilities(): array
+    {
+        $version = $this->getServerVersion();
+        return [
+            'engine' => $this->getEngine(),
+            'server_version' => $version,
+            'is_mariadb' => $this->detectMariaDb($version),
+            'is_mysql8' => !$this->detectMariaDb($version) && version_compare($version, '8.0.0', '>='),
+            'supports_views' => true,
+            'supports_triggers' => true,
+            'supports_routines' => true,
+            'supports_events' => true,
+            'supports_schemas' => false,
+            'charset' => 'utf8mb4',
+            'unbuffered' => true,
+        ];
+    }
+
+    public function quoteIdentifier(string $ident): string
+    {
+        return SqlDialect::quoteMysqlIdentifier($ident);
+    }
+
+    /**
+     * @param mixed $value
+     */
+    public function quoteValue($value): string
+    {
+        return SqlDialect::quoteValue($value, $this->getEngine());
+    }
+
+    /**
+     * @return array
+     */
+    public function listDatabases(): array
+    {
+        try {
+            $rows = $this->runRows('SHOW DATABASES');
+            $databases = [];
+            foreach ($rows as $row) {
+                $values = array_values($row);
+                $name = isset($values[0]) ? (string) $values[0] : '';
+                if ($name !== '') {
+                    $databases[] = ['name' => $name];
+                }
+            }
+            if ($databases !== []) {
+                return $databases;
+            }
+        } catch (Throwable $e) {
+            $databases = [];
+        }
+        return $this->fallbackDatabases();
+    }
+
+    public function selectDatabase(string $db, ?string $schema = null): void
+    {
+        $effective = $db !== '' ? $db : ($schema ?? '');
+        if ($effective === '') {
+            throw new InvalidArgumentException('Database name must not be empty.');
+        }
+        if ($this->mysqli === null && $this->pdo === null) {
+            $this->currentDatabase = $effective;
+            $this->connect();
+            return;
+        }
+        if ($this->mysqli !== null) {
+            $this->mysqli->select_db($effective);
+            $this->currentDatabase = $effective;
+            return;
+        }
+        if ($effective !== $this->currentDatabase) {
+            $this->close();
+            $this->currentDatabase = $effective;
+            $this->connect();
+        }
+    }
+
+    /**
+     * @return array
+     */
+    public function listSchemas(): array
+    {
+        $schemas = [];
+        foreach ($this->listDatabases() as $database) {
+            $schemas[] = (string) ($database['name'] ?? '');
+        }
+        return $schemas;
+    }
+
+    /**
+     * @return array
+     */
+    public function listTables(string $db, ?string $schema = null): array
+    {
+        return $this->listTablesByType($db, $schema, null);
+    }
+
+    /**
+     * @return array
+     */
+    public function listViews(string $db, ?string $schema = null): array
+    {
+        return $this->listTablesByType($db, $schema, 'VIEW');
+    }
+
+    /**
+     * @return array
+     */
+    public function listTriggers(string $db, ?string $schema = null): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        return $this->runRows(
+            'SELECT TRIGGER_NAME AS name, EVENT_MANIPULATION AS event, ACTION_TIMING AS timing, '
+            . 'EVENT_OBJECT_TABLE AS table_name FROM information_schema.TRIGGERS '
+            . 'WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME',
+            [$effective]
+        );
+    }
+
+    /**
+     * @return array
+     */
+    public function listRoutines(string $db, ?string $schema = null): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        return $this->runRows(
+            'SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS type, DATA_TYPE AS return_type '
+            . 'FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME',
+            [$effective]
+        );
+    }
+
+    /**
+     * @return array
+     */
+    public function listEvents(string $db, ?string $schema = null): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        return $this->runRows(
+            'SELECT EVENT_NAME AS name, EVENT_TYPE AS type, STATUS AS status '
+            . 'FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME',
+            [$effective]
+        );
+    }
+
+    /**
+     * @return array
+     */
+    public function listEngines(): array
+    {
+        return $this->runRows(
+            'SELECT ENGINE AS name, SUPPORT AS support, COMMENT AS comment, TRANSACTIONS AS transactions '
+            . 'FROM information_schema.ENGINES ORDER BY ENGINE'
+        );
+    }
+
+    /**
+     * @return array
+     */
+    public function listCollations(): array
+    {
+        return $this->runRows(
+            'SELECT COLLATION_NAME AS name, CHARACTER_SET_NAME AS charset, IS_DEFAULT AS is_default '
+            . 'FROM information_schema.COLLATIONS ORDER BY CHARACTER_SET_NAME, COLLATION_NAME'
+        );
+    }
+
+    public static function normalizeColumnDefault(?string $default, bool $isMariaDb): ?string
+    {
+        if ($default === null) {
+            return null;
+        }
+        if (!$isMariaDb) {
+            return $default;
+        }
+        if (strcasecmp($default, 'NULL') === 0) {
+            return null;
+        }
+        if (strlen($default) >= 2 && $default[0] === "'" && substr($default, -1) === "'") {
+            return strtr(substr($default, 1, -1), [
+                "''" => "'",
+                "\\'" => "'",
+                '\\\\' => '\\',
+            ]);
+        }
+        return $default;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableColumns(string $db, string $table, ?string $schema = null): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        $rows = $this->runRows(
+            'SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS is_nullable, '
+            . 'COLUMN_DEFAULT AS default_value, EXTRA AS extra, COLUMN_KEY AS column_key, '
+            . 'CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_COMMENT AS comment, '
+            . 'ORDINAL_POSITION AS position '
+            . 'FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? '
+            . 'ORDER BY ORDINAL_POSITION',
+            [$effective, $table]
+        );
+        $isMariaDb = $this->detectMariaDb($this->getServerVersion());
+        $columns = [];
+        foreach ($rows as $row) {
+            $extra = (string) ($row['extra'] ?? '');
+            $default = $row['default_value'] ?? null;
+            $columns[] = [
+                'name' => (string) ($row['name'] ?? ''),
+                'type' => (string) ($row['type'] ?? ''),
+                'nullable' => (string) ($row['is_nullable'] ?? 'YES') === 'YES',
+                'default' => self::normalizeColumnDefault($default === null ? null : (string) $default, $isMariaDb),
+                'primary_key' => (string) ($row['column_key'] ?? '') === 'PRI',
+                'auto_increment' => strpos($extra, 'auto_increment') !== false,
+                'extra' => $extra,
+                'charset' => isset($row['charset']) ? (string) $row['charset'] : null,
+                'collation' => isset($row['collation']) ? (string) $row['collation'] : null,
+                'comment' => (string) ($row['comment'] ?? ''),
+                'position' => isset($row['position']) ? (int) $row['position'] : 0,
+            ];
+        }
+        return $columns;
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableIndexes(string $db, string $table, ?string $schema = null): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        $rows = $this->runRows(
+            'SELECT INDEX_NAME AS name, COLUMN_NAME AS column_name, NON_UNIQUE AS non_unique, '
+            . 'INDEX_TYPE AS type, SEQ_IN_INDEX AS seq FROM information_schema.STATISTICS '
+            . 'WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX',
+            [$effective, $table]
+        );
+        $grouped = [];
+        foreach ($rows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            if (!isset($grouped[$name])) {
+                $grouped[$name] = [
+                    'name' => $name,
+                    'unique' => (int) ($row['non_unique'] ?? 1) === 0,
+                    'type' => (string) ($row['type'] ?? ''),
+                    'columns' => [],
+                ];
+            }
+            $grouped[$name]['columns'][] = (string) ($row['column_name'] ?? '');
+        }
+        return array_values($grouped);
+    }
+
+    /**
+     * @return array
+     */
+    public function getTableForeignKeys(string $db, string $table, ?string $schema = null): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        $rows = $this->runRows(
+            'SELECT kcu.CONSTRAINT_NAME AS name, kcu.COLUMN_NAME AS column_name, '
+            . 'kcu.REFERENCED_TABLE_NAME AS referenced_table, '
+            . 'kcu.REFERENCED_COLUMN_NAME AS referenced_column, '
+            . 'rc.UPDATE_RULE AS on_update, rc.DELETE_RULE AS on_delete '
+            . 'FROM information_schema.KEY_COLUMN_USAGE kcu '
+            . 'JOIN information_schema.REFERENTIAL_CONSTRAINTS rc '
+            . 'ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME '
+            . 'WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? AND kcu.REFERENCED_TABLE_NAME IS NOT NULL '
+            . 'ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION',
+            [$effective, $table]
+        );
+        $grouped = [];
+        foreach ($rows as $row) {
+            $name = (string) ($row['name'] ?? '');
+            if (!isset($grouped[$name])) {
+                $grouped[$name] = [
+                    'name' => $name,
+                    'columns' => [],
+                    'referenced_table' => (string) ($row['referenced_table'] ?? ''),
+                    'referenced_columns' => [],
+                    'on_update' => (string) ($row['on_update'] ?? ''),
+                    'on_delete' => (string) ($row['on_delete'] ?? ''),
+                ];
+            }
+            $grouped[$name]['columns'][] = (string) ($row['column_name'] ?? '');
+            $grouped[$name]['referenced_columns'][] = (string) ($row['referenced_column'] ?? '');
+        }
+        return array_values($grouped);
+    }
+
+    public function getTableDdl(string $db, string $table, ?string $schema = null): string
+    {
+        $qualified = $this->qualifiedTable($db, $table, $schema);
+        $rows = $this->runRows('SHOW CREATE TABLE ' . $qualified);
+        if ($rows === []) {
+            throw new InvalidArgumentException('Table not found: ' . $table);
+        }
+        $values = array_values($rows[0]);
+        if (count($values) < 2) {
+            throw new RuntimeException('Unexpected SHOW CREATE TABLE result.');
+        }
+        return (string) $values[1];
+    }
+
+    public function selectRows(string $db, string $table, array $options = [], ?string $schema = null): array
+    {
+        $built = SqlDialect::buildSelectSql(
+            $this->getEngine(),
+            $this->qualifiedTable($db, $table, $schema),
+            $options
+        );
+        $rows = $this->runRows($built['sql'], $built['params']);
+        $countRows = $this->runRows($built['count_sql'], $built['count_params']);
+        $total = 0;
+        if ($countRows !== [] && isset($countRows[0]['total_count'])) {
+            $total = (int) $countRows[0]['total_count'];
+        }
+        return ['rows' => $rows, 'total' => $total];
+    }
+
+    public function countRows(string $db, string $table, array $filters = [], ?string $schema = null): int
+    {
+        $qualified = $this->qualifiedTable($db, $table, $schema);
+        $params = [];
+        $where = SqlDialect::buildWhereClause($this->getEngine(), $filters, $params);
+        $rows = $this->runRows('SELECT COUNT(*) AS total_count FROM ' . $qualified . ($where !== '' ? ' ' . $where : ''), $params);
+        if ($rows !== [] && isset($rows[0]['total_count'])) {
+            return (int) $rows[0]['total_count'];
+        }
+        return 0;
+    }
+
+    public function insertRow(string $db, string $table, array $data, ?string $schema = null): string
+    {
+        $built = SqlDialect::buildInsertSql(
+            $this->getEngine(),
+            $this->qualifiedTable($db, $table, $schema),
+            $data
+        );
+        $result = $this->runWrite($built['sql'], $built['params']);
+        return (string) $result['insert_id'];
+    }
+
+    public function updateRow(string $db, string $table, array $data, array $where, ?string $schema = null): int
+    {
+        $built = SqlDialect::buildUpdateSql(
+            $this->getEngine(),
+            $this->qualifiedTable($db, $table, $schema),
+            $data,
+            $where
+        );
+        $result = $this->runWrite($built['sql'], $built['params']);
+        return (int) $result['affected'];
+    }
+
+    public function deleteRows(string $db, string $table, array $where, ?string $schema = null): int
+    {
+        $built = SqlDialect::buildDeleteSql(
+            $this->getEngine(),
+            $this->qualifiedTable($db, $table, $schema),
+            $where
+        );
+        $result = $this->runWrite($built['sql'], $built['params']);
+        return (int) $result['affected'];
+    }
+
+    public function executeRawQuery(string $sql): array
+    {
+        $trimmed = trim($sql);
+        if ($trimmed === '') {
+            throw new InvalidArgumentException('Raw query must not be empty.');
+        }
+        $statementSql = rtrim($trimmed, ';');
+        $this->connect();
+        if ($this->mysqli !== null) {
+            $result = $this->mysqli->query($statementSql);
+            if ($result === true) {
+                $affected = (int) $this->mysqli->affected_rows;
+                $this->drainMysqliResults();
+                return ['columns' => [], 'rows' => [], 'affected' => $affected];
+            }
+            if ($result === false) {
+                throw new RuntimeException('Raw MySQL query failed.');
+            }
+            $columns = [];
+            foreach ($result->fetch_fields() as $field) {
+                $columns[] = (string) $field->name;
+            }
+            $rows = [];
+            while (($row = $result->fetch_assoc()) !== null) {
+                $rows[] = $this->normalizeRow($row);
+            }
+            $result->free();
+            $this->drainMysqliResults();
+            return ['columns' => $columns, 'rows' => $rows, 'affected' => count($rows)];
+        }
+        if ($this->pdo !== null) {
+            $stmt = $this->pdo->prepare($statementSql);
+            $stmt->execute();
+            if ($stmt->columnCount() > 0) {
+                $columns = [];
+                for ($i = 0; $i < $stmt->columnCount(); $i++) {
+                    $meta = $stmt->getColumnMeta($i);
+                    $columns[] = is_array($meta) && isset($meta['name']) ? (string) $meta['name'] : (string) $i;
+                }
+                $fetched = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                $rows = is_array($fetched) ? $this->normalizeRows($fetched) : [];
+                return ['columns' => $columns, 'rows' => $rows, 'affected' => count($rows)];
+            }
+            return ['columns' => [], 'rows' => [], 'affected' => $stmt->rowCount()];
+        }
+        throw new RuntimeException('MySQL connection is unavailable.');
+    }
+
+    private function drainMysqliResults(): void
+    {
+        if ($this->mysqli === null) {
+            return;
+        }
+        while ($this->mysqli->more_results() && $this->mysqli->next_result()) {
+            $extra = $this->mysqli->store_result();
+            if ($extra instanceof mysqli_result) {
+                $extra->free();
+            }
+        }
+    }
+
+    public function explainQuery(string $sql): array
+    {
+        $trimmed = trim($sql);
+        if ($trimmed === '') {
+            throw new InvalidArgumentException('EXPLAIN requires a non-empty query.');
+        }
+        $toExplain = stripos($trimmed, 'EXPLAIN') === 0 ? rtrim($trimmed, ';') : 'EXPLAIN ' . rtrim($trimmed, ';');
+        return $this->runRows($toExplain);
+    }
+
+    /**
+     * Streaming hook for unbuffered exports: yields rows from an unbuffered
+     * cursor (`mysqli` MYSQLI_USE_RESULT / `pdo_mysql` unbuffered). No other
+     * query may run on this connection while iteration is in progress.
+     *
+     * @return iterable
+     */
+    public function iterateUnbuffered(string $sql): iterable
+    {
+        $trimmed = trim($sql);
+        if ($trimmed === '') {
+            throw new InvalidArgumentException('Unbuffered query must not be empty.');
+        }
+        $this->connect();
+        if ($this->mysqli !== null) {
+            $result = $this->mysqli->query(rtrim($trimmed, ';'), MYSQLI_USE_RESULT);
+            if ($result === false) {
+                throw new RuntimeException('Unbuffered MySQL query failed.');
+            }
+            try {
+                while (($row = $result->fetch_assoc()) !== null) {
+                    yield $this->normalizeRow($row);
+                }
+            } finally {
+                $result->free();
+            }
+            return;
+        }
+        if ($this->pdo !== null) {
+            if (!defined('PDO::MYSQL_ATTR_USE_BUFFERED_QUERY')) {
+                throw new RuntimeException('PDO unbuffered queries are unavailable on this runtime.');
+            }
+            $this->pdo->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY, false);
+            try {
+                $stmt = $this->pdo->prepare(rtrim($trimmed, ';'));
+                $stmt->execute();
+                while (($row = $stmt->fetch(PDO::FETCH_ASSOC)) !== false) {
+                    yield $this->normalizeRow(is_array($row) ? $row : []);
+                }
+            } finally {
+                $this->pdo->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY, true);
+            }
+            return;
+        }
+        throw new RuntimeException('MySQL connection is unavailable.');
+    }
+
+    protected function profileString(array $keys, string $default = ''): string
+    {
+        foreach ($keys as $key) {
+            $value = $this->profile[$key] ?? null;
+            if (is_string($value) && $value !== '') {
+                return $value;
+            }
+            if (is_int($value)) {
+                return (string) $value;
+            }
+        }
+        return $default;
+    }
+
+    /**
+     * @param mixed $default
+     * @return mixed
+     */
+    protected function profileValue(array $keys, $default = null)
+    {
+        foreach ($keys as $key) {
+            if (isset($this->profile[$key])) {
+                return $this->profile[$key];
+            }
+        }
+        return $default;
+    }
+
+    protected function profileBool(array $keys): bool
+    {
+        $value = $this->profileValue($keys, false);
+        if ($value === true || $value === 1) {
+            return true;
+        }
+        if (is_string($value)) {
+            $lower = strtolower(trim($value));
+            return $lower === '1' || $lower === 'true' || $lower === 'yes' || $lower === 'on';
+        }
+        return false;
+    }
+
+    private function connectMysqli(): void
+    {
+        mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+        $host = $this->profileString(['host'], '127.0.0.1');
+        $port = (int) $this->profileValue(['port'], 3306);
+        $socket = $this->profileString(['socket', 'unix_socket']);
+        $user = $this->profileString(['username', 'user']);
+        $password = $this->profileString(['password'], '');
+        $database = $this->currentDatabase;
+        $mysqli = new mysqli();
+        $flags = 0;
+        $sslCa = $this->profileString(['ssl_ca', 'sslCa']);
+        if ($this->profileBool(['ssl', 'use_ssl']) || $sslCa !== '') {
+            $mysqli->ssl_set(null, null, $sslCa !== '' ? $sslCa : null, null, null);
+            $flags = defined('MYSQLI_CLIENT_SSL') ? MYSQLI_CLIENT_SSL : 0;
+        }
+        $mysqli->real_connect(
+            $host,
+            $user,
+            $password,
+            $database !== '' ? $database : null,
+            $port,
+            $socket !== '' ? $socket : null,
+            $flags
+        );
+        $mysqli->set_charset('utf8mb4');
+        $this->mysqli = $mysqli;
+        $this->mode = 'mysqli';
+    }
+
+    private function connectPdoMysql(): void
+    {
+        $socket = $this->profileString(['socket', 'unix_socket']);
+        $database = $this->currentDatabase;
+        $dsn = 'mysql:';
+        if ($socket !== '') {
+            $dsn .= 'unix_socket=' . $socket;
+        } else {
+            $host = $this->profileString(['host'], '127.0.0.1');
+            $port = (int) $this->profileValue(['port'], 3306);
+            $dsn .= 'host=' . $host . ';port=' . $port;
+        }
+        if ($database !== '') {
+            $dsn .= ';dbname=' . $database;
+        }
+        $dsn .= ';charset=utf8mb4';
+        $options = [
+            PDO::ATTR_EMULATE_PREPARES => false,
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_STRINGIFY_FETCHES => false,
+        ];
+        $sslCa = $this->profileString(['ssl_ca', 'sslCa']);
+        if ($sslCa !== '' && defined('PDO::MYSQL_ATTR_SSL_CA')) {
+            $options[PDO::MYSQL_ATTR_SSL_CA] = $sslCa;
+        }
+        $user = $this->profileString(['username', 'user']);
+        $password = $this->profileString(['password'], '');
+        $this->pdo = new PDO($dsn, $user !== '' ? $user : null, $password !== '' ? $password : null, $options);
+        $this->mode = 'pdo';
+    }
+
+    /**
+     * @param array $params
+     * @return array
+     */
+    private function runRows(string $sql, array $params = []): array
+    {
+        $this->connect();
+        if ($this->mysqli !== null) {
+            $stmt = $this->mysqli->prepare($sql);
+            try {
+                $this->bindMysqliParams($stmt, $params);
+                $stmt->execute();
+                $result = $stmt->get_result();
+                if ($result === false) {
+                    throw new RuntimeException('MySQL query returned no result set.');
+                }
+                $rows = [];
+                while (($row = $result->fetch_assoc()) !== null) {
+                    $rows[] = $this->normalizeRow($row);
+                }
+                $result->free();
+                return $rows;
+            } finally {
+                $stmt->close();
+            }
+        }
+        if ($this->pdo !== null) {
+            $stmt = $this->pdo->prepare($sql);
+            $this->bindPdoParams($stmt, $params);
+            $stmt->execute();
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            return is_array($rows) ? $this->normalizeRows($rows) : [];
+        }
+        throw new RuntimeException('MySQL connection is unavailable.');
+    }
+
+    /**
+     * @param array $params
+     * @return array{affected: int, insert_id: string}
+     */
+    private function runWrite(string $sql, array $params = []): array
+    {
+        $this->connect();
+        if ($this->mysqli !== null) {
+            $stmt = $this->mysqli->prepare($sql);
+            try {
+                $this->bindMysqliParams($stmt, $params);
+                $stmt->execute();
+                return [
+                    'affected' => (int) $stmt->affected_rows,
+                    'insert_id' => (string) $this->mysqli->insert_id,
+                ];
+            } finally {
+                $stmt->close();
+            }
+        }
+        if ($this->pdo !== null) {
+            $stmt = $this->pdo->prepare($sql);
+            $this->bindPdoParams($stmt, $params);
+            $stmt->execute();
+            $insertId = $this->pdo->lastInsertId();
+            return [
+                'affected' => $stmt->rowCount(),
+                'insert_id' => $insertId === false ? '' : (string) $insertId,
+            ];
+        }
+        throw new RuntimeException('MySQL connection is unavailable.');
+    }
+
+    /**
+     * Binds arbitrary parameter counts to mysqli_stmt using a reference array
+     * and PHP 7.4+ argument unpacking (zero dynamic dispatch helpers).
+     *
+     * @param array $params
+     */
+    private function bindMysqliParams(mysqli_stmt $stmt, array $params): void
+    {
+        $types = '';
+        $values = [];
+        foreach ($params as $param) {
+            if ($param === null) {
+                $types .= 's';
+                $values[] = null;
+            } elseif (is_bool($param)) {
+                $types .= 'i';
+                $values[] = $param ? 1 : 0;
+            } elseif (is_int($param)) {
+                $types .= 'i';
+                $values[] = $param;
+            } elseif (is_float($param)) {
+                $types .= 'd';
+                $values[] = $param;
+            } else {
+                $types .= 's';
+                $values[] = (string) $param;
+            }
+        }
+        $count = count($values);
+        if ($count === 0) {
+            return;
+        }
+        $refs = [];
+        foreach ($values as $idx => $unused) {
+            $refs[$idx] = &$values[$idx];
+        }
+        $stmt->bind_param($types, ...$refs);
+    }
+
+    /**
+     * @param array $params
+     */
+    private function bindPdoParams(PDOStatement $stmt, array $params): void
+    {
+        $position = 1;
+        foreach ($params as $value) {
+            if ($value === null) {
+                $type = PDO::PARAM_NULL;
+            } elseif (is_bool($value)) {
+                $type = PDO::PARAM_BOOL;
+            } elseif (is_int($value)) {
+                $type = PDO::PARAM_INT;
+            } else {
+                $type = PDO::PARAM_STR;
+            }
+            $stmt->bindValue($position, $value, $type);
+            $position++;
+        }
+    }
+
+    /**
+     * @return array
+     */
+    private function fallbackDatabases(): array
+    {
+        $names = [];
+        try {
+            $rows = $this->runRows('SELECT DATABASE() AS name');
+            foreach ($rows as $row) {
+                $name = isset($row['name']) ? (string) $row['name'] : '';
+                if ($name !== '') {
+                    $names[] = $name;
+                }
+            }
+        } catch (Throwable $e) {
+            $names = [];
+        }
+        $loginDb = $this->currentDatabase !== '' ? $this->currentDatabase : $this->profileString(['database', 'db']);
+        if ($loginDb !== '' && !in_array($loginDb, $names, true)) {
+            $names[] = $loginDb;
+        }
+        $databases = [];
+        foreach ($names as $name) {
+            $databases[] = ['name' => $name];
+        }
+        return $databases;
+    }
+
+    private function detectMariaDb(string $version): bool
+    {
+        if ($this->isMariaDb !== null) {
+            return $this->isMariaDb;
+        }
+        if (stripos($version, 'MariaDB') !== false) {
+            $this->isMariaDb = true;
+            return true;
+        }
+        try {
+            $rows = $this->runRows("SELECT @@version_comment AS comment");
+            $comment = $rows !== [] && isset($rows[0]['comment']) ? (string) $rows[0]['comment'] : '';
+            $this->isMariaDb = stripos($comment, 'MariaDB') !== false;
+        } catch (Throwable $e) {
+            $this->isMariaDb = false;
+        }
+        return $this->isMariaDb;
+    }
+
+    /**
+     * @return array
+     */
+    private function listTablesByType(string $db, ?string $schema, ?string $type): array
+    {
+        $effective = $this->effectiveDatabase($db, $schema);
+        $sql = 'SELECT TABLE_NAME AS name, TABLE_TYPE AS type, ENGINE AS engine, '
+            . 'TABLE_ROWS AS rows_estimate, DATA_LENGTH AS data_bytes, INDEX_LENGTH AS index_bytes, '
+            . 'COALESCE(DATA_FREE, 0) AS data_free, AUTO_INCREMENT AS auto_increment, '
+            . 'TABLE_COLLATION AS collation, TABLE_COMMENT AS comment '
+            . 'FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?';
+        $params = [$effective];
+        if ($type !== null && $type !== '') {
+            $sql .= ' AND TABLE_TYPE = ?';
+            $params[] = $type;
+        }
+        $sql .= ' ORDER BY TABLE_NAME';
+        $rows = $this->runRows($sql, $params);
+        $tables = [];
+        foreach ($rows as $row) {
+            $tables[] = [
+                'name' => (string) ($row['name'] ?? ''),
+                'type' => (string) ($row['type'] ?? ''),
+                'engine' => isset($row['engine']) ? (string) $row['engine'] : null,
+                'rows_estimate' => isset($row['rows_estimate']) ? (string) $row['rows_estimate'] : '0',
+                'data_bytes' => isset($row['data_bytes']) ? (string) $row['data_bytes'] : '0',
+                'index_bytes' => isset($row['index_bytes']) ? (string) $row['index_bytes'] : '0',
+                'data_free' => isset($row['data_free']) ? (string) $row['data_free'] : '0',
+                'auto_increment' => isset($row['auto_increment']) ? (string) $row['auto_increment'] : null,
+                'collation' => isset($row['collation']) ? (string) $row['collation'] : null,
+                'comment' => isset($row['comment']) ? (string) $row['comment'] : '',
+            ];
+        }
+        return $tables;
+    }
+
+    private function effectiveDatabase(string $db, ?string $schema): string
+    {
+        $effective = $schema !== null && $schema !== '' ? $schema : $db;
+        if ($effective === '') {
+            $effective = $this->currentDatabase;
+        }
+        if ($effective === '') {
+            throw new InvalidArgumentException('Database name must not be empty.');
+        }
+        return $effective;
+    }
+
+    private function qualifiedTable(string $db, string $table, ?string $schema): string
+    {
+        $effective = $schema !== null && $schema !== '' ? $schema : $db;
+        if ($effective === '') {
+            $effective = $this->currentDatabase;
+        }
+        if ($effective !== '') {
+            return $this->quoteIdentifier($effective) . '.' . $this->quoteIdentifier($table);
+        }
+        return $this->quoteIdentifier($table);
+    }
+
+    /**
+     * @param mixed $value
+     * @return mixed
+     */
+    private function normalizeFetchedValue($value)
+    {
+        if (is_int($value) && ($value > 9007199254740991 || $value < -9007199254740991)) {
+            return (string) $value;
+        }
+        return $value;
+    }
+
+    /**
+     * @param array $row
+     * @return array
+     */
+    private function normalizeRow(array $row): array
+    {
+        $normalized = [];
+        foreach ($row as $key => $value) {
+            $normalized[$key] = $this->normalizeFetchedValue($value);
+        }
+        return $normalized;
+    }
+
+    /**
+     * @param array $rows
+     * @return array
+     */
+    private function normalizeRows(array $rows): array
+    {
+        $normalized = [];
+        foreach ($rows as $row) {
+            $normalized[] = is_array($row) ? $this->normalizeRow($row) : $row;
+        }
+        return $normalized;
+    }
+
+    public function createTable(string $db, string $table, array $columns, array $options = [], ?string $schema = null): string
+    {
+        $this->selectDatabase($db);
+        $sql = SqlDialect::buildCreateTableDdl(SqlDialect::ENGINE_MYSQL, $table, $columns, $options, null);
+        $this->executeRawQuery($sql);
+        if (!empty($options['indexes']) && is_array($options['indexes'])) {
+            foreach ($options['indexes'] as $idx) {
+                if (is_array($idx)) {
+                    $this->manageIndex($db, $table, array_merge(['action' => 'create'], $idx), null);
+                }
+            }
+        }
+        return $sql;
+    }
+
+    /**
+     * @param array $col
+     */
+    public static function buildMysqlColumnDefinition(array $col): string
+    {
+        $colName = SqlDialect::quoteIdentifier((string) ($col['name'] ?? ''), SqlDialect::ENGINE_MYSQL);
+        $type = trim((string) ($col['type'] ?? 'VARCHAR(255)'));
+        if ($type === '' || preg_match('/^[A-Za-z0-9_ ()\',\.\-]+$/', $type) !== 1) {
+            throw new InvalidArgumentException('Invalid column type.');
+        }
+        $len = trim((string) ($col['length'] ?? ''));
+        if ($len !== '' && strpos($type, '(') === false && preg_match('/^[0-9,\s\'"]+$/', $len) === 1) {
+            $type = (string) preg_replace('/^([A-Za-z0-9_]+)/', '$1(' . $len . ')', $type, 1);
+        }
+
+        $sql = $colName . ' ' . $type;
+        if (!empty($col['unsigned'])) {
+            $sql .= ' UNSIGNED';
+        }
+        if (!empty($col['zerofill'])) {
+            $sql .= ' ZEROFILL';
+        }
+        if (!empty($col['binary'])) {
+            $sql .= ' BINARY';
+        }
+        $charset = trim((string) ($col['charset'] ?? ''));
+        if ($charset !== '' && preg_match('/^[A-Za-z0-9_]+$/', $charset) === 1) {
+            $sql .= ' CHARACTER SET ' . $charset;
+        }
+        $collation = trim((string) ($col['collation'] ?? ''));
+        if ($collation !== '' && preg_match('/^[A-Za-z0-9_]+$/', $collation) === 1) {
+            $sql .= ' COLLATE ' . $collation;
+        }
+
+        $nullable = array_key_exists('nullable', $col) ? (bool) $col['nullable'] : true;
+        $sql .= $nullable ? ' NULL' : ' NOT NULL';
+
+        if (array_key_exists('default', $col) && $col['default'] !== null) {
+            $def = (string) $col['default'];
+            if ($def !== '') {
+                $upperDef = strtoupper(trim($def));
+                if ($upperDef === 'NULL' || $upperDef === 'CURRENT_TIMESTAMP' || $upperDef === 'CURRENT_TIMESTAMP()' || is_numeric($def)) {
+                    $sql .= ' DEFAULT ' . trim($def);
+                } elseif ($def === "''") {
+                    $sql .= " DEFAULT ''";
+                } else {
+                    $sql .= " DEFAULT '" . str_replace(['\\', "'"], ['\\\\', "''"], $def) . "'";
+                }
+            } elseif (!empty($col['default_empty_string'])) {
+                $sql .= " DEFAULT ''";
+            }
+        }
+
+        if (!empty($col['on_update'])) {
+            $onUpd = is_string($col['on_update']) ? trim($col['on_update']) : '';
+            $sql .= ($onUpd !== '' && stripos($onUpd, 'CURRENT_TIMESTAMP') !== false)
+                ? ' ON UPDATE ' . $onUpd
+                : ' ON UPDATE CURRENT_TIMESTAMP';
+        }
+        if (!empty($col['auto_increment'])) {
+            $sql .= ' AUTO_INCREMENT';
+        }
+        $comment = isset($col['comment']) ? trim((string) $col['comment']) : '';
+        if ($comment !== '') {
+            $sql .= " COMMENT '" . str_replace(['\\', "'"], ['\\\\', "''"], $comment) . "'";
+        }
+        return $sql;
+    }
+
+    /**
+     * @param array $spec
+     */
+    public static function buildAlterTableSql(string $table, array $spec): string
+    {
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_MYSQL);
+        $op = (string) ($spec['op'] ?? '');
+        $sql = '';
+        if (($op === 'add_column' || $op === 'modify_column') && !empty($spec['column']) && is_array($spec['column'])) {
+            $col = $spec['column'];
+            $def = self::buildMysqlColumnDefinition($col);
+            $verb = $op === 'add_column' ? ' ADD COLUMN ' : ' MODIFY COLUMN ';
+            $sql = 'ALTER TABLE ' . $qTable . $verb . $def;
+            $after = (string) ($col['after'] ?? $spec['after'] ?? '');
+            $first = !empty($col['first']) || !empty($spec['first']);
+            if ($after !== '') {
+                $sql .= ' AFTER ' . SqlDialect::quoteIdentifier($after, SqlDialect::ENGINE_MYSQL);
+            } elseif ($first) {
+                $sql .= ' FIRST';
+            }
+        } elseif ($op === 'drop_column' && !empty($spec['column'])) {
+            $sql = 'ALTER TABLE ' . $qTable . ' DROP COLUMN ' . SqlDialect::quoteIdentifier((string) $spec['column'], SqlDialect::ENGINE_MYSQL);
+        } elseif ($op === 'rename_column') {
+            $from = (string) ($spec['from'] ?? $spec['name'] ?? '');
+            $to = (string) ($spec['to'] ?? $spec['new_name'] ?? '');
+            if ($from !== '' && $to !== '') {
+                $sql = 'ALTER TABLE ' . $qTable . ' RENAME COLUMN '
+                    . SqlDialect::quoteIdentifier($from, SqlDialect::ENGINE_MYSQL)
+                    . ' TO ' . SqlDialect::quoteIdentifier($to, SqlDialect::ENGINE_MYSQL);
+            }
+        }
+        if ($sql === '') {
+            throw new InvalidArgumentException('Unsupported MySQL alter operation.');
+        }
+        return $sql;
+    }
+
+    public function alterTable(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $this->selectDatabase($db);
+        $sql = self::buildAlterTableSql($table, $spec);
+        $this->executeRawQuery($sql);
+        return $sql;
+    }
+
+    public function manageIndex(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $this->selectDatabase($db);
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_MYSQL);
+        $action = strtolower((string) ($spec['action'] ?? 'create'));
+        $name = trim((string) ($spec['name'] ?? ''));
+        if ($action === 'drop') {
+            $sql = strtoupper($name) === 'PRIMARY'
+                ? 'ALTER TABLE ' . $qTable . ' DROP PRIMARY KEY'
+                : 'ALTER TABLE ' . $qTable . ' DROP INDEX ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_MYSQL);
+            $this->executeRawQuery($sql);
+            return $sql;
+        }
+        $cols = isset($spec['columns']) && is_array($spec['columns']) ? $spec['columns'] : [];
+        if ($cols === []) {
+            throw new InvalidArgumentException('At least one column is required for index.');
+        }
+        $type = strtoupper(trim((string) ($spec['type'] ?? 'INDEX')));
+        $colParts = [];
+        foreach ($cols as $c) {
+            $cName = is_array($c) ? (string) ($c['column'] ?? '') : (string) $c;
+            $part = SqlDialect::quoteIdentifier($cName, SqlDialect::ENGINE_MYSQL);
+            if (is_array($c) && !empty($c['length']) && (int) $c['length'] > 0) {
+                $part .= '(' . (int) $c['length'] . ')';
+            }
+            if (is_array($c) && strtoupper((string) ($c['direction'] ?? 'ASC')) === 'DESC') {
+                $part .= ' DESC';
+            }
+            $colParts[] = $part;
+        }
+        $kindSql = in_array($type, ['PRIMARY', 'UNIQUE', 'FULLTEXT', 'SPATIAL'], true)
+            ? ($type === 'PRIMARY' ? 'PRIMARY KEY' : $type . ' INDEX')
+            : 'INDEX';
+        $nameSql = $type === 'PRIMARY' ? '' : (' ' . SqlDialect::quoteIdentifier($name !== '' ? $name : 'idx_' . $table, SqlDialect::ENGINE_MYSQL));
+        $sql = 'ALTER TABLE ' . $qTable . ' ADD ' . $kindSql . $nameSql . ' (' . implode(', ', $colParts) . ')';
+        $this->executeRawQuery($sql);
+        return $sql;
+    }
+
+    public function manageForeignKey(string $db, string $table, array $spec, ?string $schema = null): string
+    {
+        $this->selectDatabase($db);
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_MYSQL);
+        $action = strtolower((string) ($spec['action'] ?? 'create'));
+        $name = trim((string) ($spec['name'] ?? ''));
+        if ($action === 'drop') {
+            if ($name === '') {
+                throw new InvalidArgumentException('Foreign key name is required to drop.');
+            }
+            $sql = 'ALTER TABLE ' . $qTable . ' DROP FOREIGN KEY ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_MYSQL);
+            $this->executeRawQuery($sql);
+            return $sql;
+        }
+        $col = (string) ($spec['column'] ?? '');
+        $refTable = (string) ($spec['ref_table'] ?? '');
+        $refCol = (string) ($spec['ref_column'] ?? '');
+        $fkName = $name !== '' ? $name : 'fk_' . $table . '_' . $col;
+        $onDel = SqlDialect::normalizeFkAction((string) ($spec['on_delete'] ?? 'RESTRICT'));
+        $onUpd = SqlDialect::normalizeFkAction((string) ($spec['on_update'] ?? 'RESTRICT'));
+        $sql = 'ALTER TABLE ' . $qTable . ' ADD CONSTRAINT ' . SqlDialect::quoteIdentifier($fkName, SqlDialect::ENGINE_MYSQL)
+            . ' FOREIGN KEY (' . SqlDialect::quoteIdentifier($col, SqlDialect::ENGINE_MYSQL) . ')'
+            . ' REFERENCES ' . SqlDialect::quoteIdentifier($refTable, SqlDialect::ENGINE_MYSQL)
+            . ' (' . SqlDialect::quoteIdentifier($refCol, SqlDialect::ENGINE_MYSQL) . ')'
+            . ' ON DELETE ' . $onDel . ' ON UPDATE ' . $onUpd;
+        $this->executeRawQuery($sql);
+        return $sql;
+    }
+
+    public function createDatabase(string $name, array $options = []): void
+    {
+        $sql = 'CREATE DATABASE ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_MYSQL);
+        if (!empty($options['charset']) && preg_match('/^[A-Za-z0-9_]+$/', (string) $options['charset']) === 1) {
+            $sql .= ' CHARACTER SET ' . (string) $options['charset'];
+        }
+        if (!empty($options['collation']) && preg_match('/^[A-Za-z0-9_]+$/', (string) $options['collation']) === 1) {
+            $sql .= ' COLLATE ' . (string) $options['collation'];
+        }
+        $this->executeRawQuery($sql);
+    }
+
+    public function dropDatabase(string $name): void
+    {
+        $this->executeRawQuery('DROP DATABASE ' . SqlDialect::quoteIdentifier($name, SqlDialect::ENGINE_MYSQL));
+    }
+
+    public static function buildChangeCollationSql(string $table, string $collation): string
+    {
+        $coll = trim($collation);
+        if (preg_match('/^[A-Za-z0-9_]+$/', $coll) !== 1) {
+            throw new InvalidArgumentException('Invalid collation.');
+        }
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_MYSQL);
+        $parts = explode('_', $coll, 2);
+        $charset = ($parts[0] !== '' && preg_match('/^[A-Za-z0-9]+$/', $parts[0]) === 1)
+            ? $parts[0]
+            : 'utf8mb4';
+        return 'ALTER TABLE ' . $qTable . ' CONVERT TO CHARACTER SET ' . $charset . ' COLLATE ' . $coll;
+    }
+
+    public function tableOperation(string $db, string $table, string $op, array $options = [], ?string $schema = null): array
+    {
+        $this->selectDatabase($db);
+        $qTable = SqlDialect::quoteIdentifier($table, SqlDialect::ENGINE_MYSQL);
+        switch (strtolower($op)) {
+            case 'analyze':
+                return ['ok' => true, 'rows' => $this->executeRawQuery('ANALYZE TABLE ' . $qTable)['rows']];
+            case 'optimize':
+                return ['ok' => true, 'rows' => $this->executeRawQuery('OPTIMIZE TABLE ' . $qTable)['rows']];
+            case 'check':
+                return ['ok' => true, 'rows' => $this->executeRawQuery('CHECK TABLE ' . $qTable)['rows']];
+            case 'repair':
+                return ['ok' => true, 'rows' => $this->executeRawQuery('REPAIR TABLE ' . $qTable)['rows']];
+            case 'truncate':
+                $this->executeRawQuery('TRUNCATE TABLE ' . $qTable);
+                return ['ok' => true, 'message' => 'Truncated ' . $table];
+            case 'drop':
+                $this->executeRawQuery('DROP TABLE ' . $qTable);
+                return ['ok' => true, 'message' => 'Dropped ' . $table];
+            case 'rename':
+                $newName = trim((string) ($options['new_name'] ?? ''));
+                $this->executeRawQuery('RENAME TABLE ' . $qTable . ' TO ' . SqlDialect::quoteIdentifier($newName, SqlDialect::ENGINE_MYSQL));
+                return ['ok' => true, 'message' => 'Renamed to ' . $newName];
+            case 'copy':
+                $newName = trim((string) ($options['new_name'] ?? ''));
+                $qNew = SqlDialect::quoteIdentifier($newName, SqlDialect::ENGINE_MYSQL);
+                $this->executeRawQuery('CREATE TABLE ' . $qNew . ' LIKE ' . $qTable);
+                if (!empty($options['with_data'])) {
+                    $this->executeRawQuery('INSERT INTO ' . $qNew . ' SELECT * FROM ' . $qTable);
+                }
+                return ['ok' => true, 'message' => 'Copied to ' . $newName];
+            case 'change_engine':
+                $eng = trim((string) ($options['engine'] ?? 'InnoDB'));
+                if (preg_match('/^[A-Za-z0-9_]+$/', $eng) !== 1) {
+                    throw new InvalidArgumentException('Invalid storage engine.');
+                }
+                $this->executeRawQuery('ALTER TABLE ' . $qTable . ' ENGINE=' . $eng);
+                return ['ok' => true, 'message' => 'Engine changed to ' . $eng];
+            case 'change_collation':
+                $coll = trim((string) ($options['collation'] ?? 'utf8mb4_unicode_ci'));
+                $this->executeRawQuery(self::buildChangeCollationSql($table, $coll));
+                return ['ok' => true, 'message' => 'Collation changed to ' . $coll];
+            case 'set_auto_increment':
+                $val = max(1, (int) ($options['value'] ?? 1));
+                $this->executeRawQuery('ALTER TABLE ' . $qTable . ' AUTO_INCREMENT=' . $val);
+                return ['ok' => true, 'message' => 'AUTO_INCREMENT set to ' . $val];
+            default:
+                throw new InvalidArgumentException('Unsupported MySQL table operation: ' . $op);
+        }
+    }
+}
+
+/**
+ * Explicit engine dispatch for driver creation (no dynamic class names).
+ */
+final class DriverFactory
+{
+    /**
+     * @param array $profile engine-specific connection profile
+     */
+    public static function connect(array $profile, ?PathGuard $sqliteGuard = null): DatabaseDriverInterface
+    {
+        $engine = SqlDialect::normalizeEngine(isset($profile['engine']) ? (string) $profile['engine'] : '');
+        switch ($engine) {
+            case SqlDialect::ENGINE_MYSQL:
+                $driver = new MySqlDriver($profile);
+                break;
+            case SqlDialect::ENGINE_POSTGRESQL:
+                $driver = new PostgresDriver($profile);
+                break;
+            case SqlDialect::ENGINE_SQLITE:
+                if ($sqliteGuard === null) {
+                    throw new InvalidArgumentException('SQLite connections require a PathGuard.');
+                }
+                $driver = new SqliteDriver($profile, $sqliteGuard);
+                break;
+            default:
+                throw new InvalidArgumentException('Unsupported database engine.');
+        }
+        $driver->connect();
+        return $driver;
+    }
+}
+
+/**
+ * HTTP request router and security header enforcement.
+ */
+/**
+ * Stateful, resumable SQL lexer supporting MySQL, PostgreSQL, and SQLite.
+ * Streams from file handles in bounded byte chunks without loading entire
+ * dumps into memory, preserving DELIMITER directives, $tag$ dollar-quoting,
+ * conditional MySQL comments, and escaped quotes.
+ */
