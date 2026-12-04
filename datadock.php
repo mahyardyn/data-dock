@@ -4838,3 +4838,1197 @@ final class DriverFactory
  * dumps into memory, preserving DELIMITER directives, $tag$ dollar-quoting,
  * conditional MySQL comments, and escaped quotes.
  */
+final class SqlLexer
+{
+    private const STATE_NORMAL = 0;
+    private const STATE_SINGLE_QUOTE = 1;
+    private const STATE_DOUBLE_QUOTE = 2;
+    private const STATE_BACKTICK = 3;
+    private const STATE_LINE_COMMENT = 4;
+    private const STATE_BLOCK_COMMENT = 5;
+    private const STATE_DOLLAR_QUOTE = 6;
+
+    private bool $backslashEscapes;
+
+    public function __construct(bool $backslashEscapes = true)
+    {
+        $this->backslashEscapes = $backslashEscapes;
+    }
+
+    /**
+     * @return string[]
+     */
+    public function lexString(string $sql, string $delimiter = ';'): array
+    {
+        $stream = fopen('php://temp', 'r+b');
+        if ($stream === false) {
+            throw new RuntimeException('Unable to open temporary stream for SQL lexing.');
+        }
+        fwrite($stream, $sql);
+        rewind($stream);
+        $res = $this->lexFileChunk($stream, 0, 0, 65536, $delimiter);
+        fclose($stream);
+        return $res['statements'];
+    }
+
+    /**
+     * @param resource $handle
+     * @return array{statements: string[], statement_offsets: array, nextOffset: int, eof: bool, delimiter: string}
+     */
+    public function lexFileChunk($handle, int $offset, int $maxStatements = 100, int $bufferSize = 65536, string $delimiter = ';'): array
+    {
+        if ($bufferSize < 16) {
+            $bufferSize = 16;
+        }
+        fseek($handle, $offset, SEEK_SET);
+
+        $state = self::STATE_NORMAL;
+        $dollarTag = '';
+        $isConditionalComment = false;
+        $statements = [];
+        $statementOffsets = [];
+        $current = '';
+        $lastSafeOffset = $offset;
+        $buf = '';
+        $bufStart = $offset;
+        $pos = 0;
+        $streamEof = false;
+
+        $this->fillChunkBuffer($handle, $buf, $bufStart, $pos, $bufferSize, $streamEof);
+
+        while ($pos < strlen($buf) || !$streamEof) {
+            if (strlen($buf) - $pos < 32 && !$streamEof) {
+                $this->fillChunkBuffer($handle, $buf, $bufStart, $pos, $bufferSize, $streamEof);
+            }
+            $len = strlen($buf);
+            if ($pos >= $len) {
+                break;
+            }
+
+            $ch = $buf[$pos];
+            $next = ($pos + 1 < $len) ? $buf[$pos + 1] : '';
+
+            if ($state === self::STATE_NORMAL) {
+                // Handle DELIMITER directive at start of statement
+                if (trim($current) === '' && ($ch === 'D' || $ch === 'd')) {
+                    if (strlen($buf) - $pos < 128 && !$streamEof) {
+                        $this->fillChunkBuffer($handle, $buf, $bufStart, $pos, $bufferSize, $streamEof);
+                        $len = strlen($buf);
+                    }
+                    $slice = substr($buf, $pos, 256);
+                    if (preg_match('/^DELIMITER[ \t]+(\S+)[ \t]*(?:\r?\n|$)/i', $slice, $dm) === 1) {
+                        $delimiter = $dm[1];
+                        $pos += strlen($dm[0]);
+                        $lastSafeOffset = $bufStart + $pos;
+                        $current = '';
+                        continue;
+                    }
+                }
+
+                // Check active delimiter match
+                $delimLen = strlen($delimiter);
+                if ($delimLen > 0) {
+                    if (strlen($buf) - $pos < $delimLen && !$streamEof) {
+                        $this->fillChunkBuffer($handle, $buf, $bufStart, $pos, $bufferSize, $streamEof);
+                        $len = strlen($buf);
+                    }
+                    if ($pos + $delimLen <= $len && substr($buf, $pos, $delimLen) === $delimiter) {
+                        $trimmed = trim($current);
+                        if ($trimmed !== '') {
+                            $statements[] = $trimmed;
+                            $statementOffsets[] = [
+                                'end_offset' => $bufStart + $pos + $delimLen,
+                                'delimiter' => $delimiter,
+                            ];
+                        }
+                        $current = '';
+                        $pos += $delimLen;
+                        $lastSafeOffset = $bufStart + $pos;
+                        if ($maxStatements > 0 && count($statements) >= $maxStatements) {
+                            return [
+                                'statements' => $statements,
+                                'statement_offsets' => $statementOffsets,
+                                'nextOffset' => $lastSafeOffset,
+                                'eof' => false,
+                                'delimiter' => $delimiter,
+                            ];
+                        }
+                        continue;
+                    }
+                }
+
+                if ($ch === "'") {
+                    $state = self::STATE_SINGLE_QUOTE;
+                    $current .= $ch;
+                    $pos++;
+                    continue;
+                }
+                if ($ch === '"') {
+                    $state = self::STATE_DOUBLE_QUOTE;
+                    $current .= $ch;
+                    $pos++;
+                    continue;
+                }
+                if ($ch === '`') {
+                    $state = self::STATE_BACKTICK;
+                    $current .= $ch;
+                    $pos++;
+                    continue;
+                }
+                if ($ch === '-' && $next === '-') {
+                    $after = ($pos + 2 < $len) ? $buf[$pos + 2] : '';
+                    if ($after === ' ' || $after === "\t" || $after === "\r" || $after === "\n" || $after === '') {
+                        $state = self::STATE_LINE_COMMENT;
+                        $pos += 2;
+                        continue;
+                    }
+                }
+                if ($ch === '#') {
+                    $state = self::STATE_LINE_COMMENT;
+                    $pos++;
+                    continue;
+                }
+                if ($ch === '/' && $next === '*') {
+                    $after = ($pos + 2 < $len) ? $buf[$pos + 2] : '';
+                    $isConditionalComment = ($after === '!');
+                    $state = self::STATE_BLOCK_COMMENT;
+                    if ($isConditionalComment) {
+                        $current .= '/*';
+                    }
+                    $pos += 2;
+                    continue;
+                }
+                if ($ch === '$') {
+                    if (strlen($buf) - $pos < 64 && !$streamEof) {
+                        $this->fillChunkBuffer($handle, $buf, $bufStart, $pos, $bufferSize, $streamEof);
+                        $len = strlen($buf);
+                    }
+                    $slice = substr($buf, $pos, 64);
+                    if (preg_match('/^\$([A-Za-z_][A-Za-z0-9_]*)?\$/', $slice, $tm) === 1) {
+                        $dollarTag = $tm[0];
+                        $state = self::STATE_DOLLAR_QUOTE;
+                        $current .= $dollarTag;
+                        $pos += strlen($dollarTag);
+                        continue;
+                    }
+                }
+
+                $current .= $ch;
+                $pos++;
+                continue;
+            }
+
+            if ($state === self::STATE_SINGLE_QUOTE) {
+                $current .= $ch;
+                if ($this->backslashEscapes && $ch === '\\' && $next !== '') {
+                    $current .= $next;
+                    $pos += 2;
+                    continue;
+                }
+                if ($ch === "'") {
+                    if ($next === "'") {
+                        $current .= "'";
+                        $pos += 2;
+                        continue;
+                    }
+                    $state = self::STATE_NORMAL;
+                }
+                $pos++;
+                continue;
+            }
+
+            if ($state === self::STATE_DOUBLE_QUOTE) {
+                $current .= $ch;
+                if ($this->backslashEscapes && $ch === '\\' && $next !== '') {
+                    $current .= $next;
+                    $pos += 2;
+                    continue;
+                }
+                if ($ch === '"') {
+                    if ($next === '"') {
+                        $current .= '"';
+                        $pos += 2;
+                        continue;
+                    }
+                    $state = self::STATE_NORMAL;
+                }
+                $pos++;
+                continue;
+            }
+
+            if ($state === self::STATE_BACKTICK) {
+                $current .= $ch;
+                if ($ch === '`') {
+                    if ($next === '`') {
+                        $current .= '`';
+                        $pos += 2;
+                        continue;
+                    }
+                    $state = self::STATE_NORMAL;
+                }
+                $pos++;
+                continue;
+            }
+
+            if ($state === self::STATE_LINE_COMMENT) {
+                if ($ch === "\n") {
+                    $state = self::STATE_NORMAL;
+                    if (trim($current) !== '') {
+                        $current .= "\n";
+                    } else {
+                        $lastSafeOffset = $bufStart + $pos + 1;
+                    }
+                }
+                $pos++;
+                continue;
+            }
+
+            if ($state === self::STATE_BLOCK_COMMENT) {
+                if ($ch === '*' && $next === '/') {
+                    if ($isConditionalComment) {
+                        $current .= '*/';
+                    } elseif (trim($current) === '') {
+                        $lastSafeOffset = $bufStart + $pos + 2;
+                    }
+                    $isConditionalComment = false;
+                    $state = self::STATE_NORMAL;
+                    $pos += 2;
+                    continue;
+                }
+                if ($isConditionalComment) {
+                    $current .= $ch;
+                }
+                $pos++;
+                continue;
+            }
+
+            if ($state === self::STATE_DOLLAR_QUOTE) {
+                $tagLen = strlen($dollarTag);
+                if (strlen($buf) - $pos < $tagLen && !$streamEof) {
+                    $this->fillChunkBuffer($handle, $buf, $bufStart, $pos, $bufferSize, $streamEof);
+                    $len = strlen($buf);
+                }
+                if ($pos + $tagLen <= $len && substr($buf, $pos, $tagLen) === $dollarTag) {
+                    $current .= $dollarTag;
+                    $pos += $tagLen;
+                    $state = self::STATE_NORMAL;
+                    $dollarTag = '';
+                    continue;
+                }
+                $current .= $ch;
+                $pos++;
+            }
+        }
+
+        $trimmed = trim($current);
+        if ($trimmed !== '') {
+            $statements[] = $trimmed;
+            $statementOffsets[] = [
+                'end_offset' => $bufStart + $pos,
+                'delimiter' => $delimiter,
+            ];
+        }
+        return [
+            'statements' => $statements,
+            'statement_offsets' => $statementOffsets,
+            'nextOffset' => $bufStart + $pos,
+            'eof' => true,
+            'delimiter' => $delimiter,
+        ];
+    }
+
+    /**
+     * @param resource $handle
+     */
+    private function fillChunkBuffer($handle, string &$buf, int &$bufStart, int &$pos, int $bufferSize, bool &$streamEof): void
+    {
+        if ($streamEof) {
+            return;
+        }
+        $remaining = substr($buf, $pos);
+        $bufStart += $pos;
+        $pos = 0;
+        $chunk = fread($handle, $bufferSize);
+        if ($chunk === false || $chunk === '') {
+            $streamEof = true;
+            $buf = $remaining;
+        } else {
+            $buf = $remaining . $chunk;
+        }
+    }
+}
+
+/**
+ * Resumable chunked SQL / .sql.gz / .sql.zip import service for low-limit
+ * shared hosting. Uses fopen/gzopen/ZipArchive (never gzinflate/base64_decode).
+ */
+final class ChunkedImportService
+{
+    private ConfigResolver $config;
+
+    public function __construct(ConfigResolver $config)
+    {
+        $this->config = $config;
+    }
+
+    public function initJob(string $filename): array
+    {
+        $this->cleanupStaleJobs();
+        $jobId = bin2hex(random_bytes(12));
+        $dir = $this->jobDir($jobId);
+        if (!@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            throw new RuntimeException('Unable to create import job directory.');
+        }
+        $limits = $this->config->getRuntimeLimits();
+        $postMax = (int) ($limits['post_max_size'] ?? 2097152);
+        $uploadMax = (int) ($limits['upload_max_filesize'] ?? 2097152);
+        $chunkSize = 1048576;
+        if ($postMax > 0) {
+            $chunkSize = min($chunkSize, (int) floor($postMax * 0.5));
+        }
+        if ($uploadMax > 0) {
+            $chunkSize = min($chunkSize, (int) floor($uploadMax * 0.75));
+        }
+        $chunkSize = max(65536, $chunkSize);
+
+        $meta = [
+            'job_id' => $jobId,
+            'filename' => basename($filename),
+            'offset' => 0,
+            'delimiter' => ';',
+            'prepared' => false,
+            'total_bytes' => 0,
+            'statements_ok' => 0,
+            'statements_failed' => 0,
+            'errors' => [],
+            'created_at' => time(),
+        ];
+        $this->saveMeta($jobId, $meta);
+        return ['job_id' => $jobId, 'chunk_size' => $chunkSize];
+    }
+
+    public function appendChunk(string $jobId, string $bytes): int
+    {
+        $dir = $this->assertJobDir($jobId);
+        $rawPath = $dir . DIRECTORY_SEPARATOR . 'upload.bin';
+        $fp = fopen($rawPath, 'ab');
+        if ($fp === false) {
+            throw new RuntimeException('Unable to open chunk target.');
+        }
+        fwrite($fp, $bytes);
+        fclose($fp);
+        clearstatcache(true, $rawPath);
+        return (int) filesize($rawPath);
+    }
+
+    public function initLocalFileJob(string $relativePath): array
+    {
+        if (!$this->config->isLocalImportEnabled()) {
+            throw new RuntimeException('Local server-side import is disabled.');
+        }
+        $guard = new PathGuard($this->config->getImportRootDir());
+        $sourcePath = $guard->resolveExisting($this->config->getImportRootDir() . DIRECTORY_SEPARATOR . ltrim($relativePath, '/\\'));
+        $init = $this->initJob(basename($sourcePath));
+        $jobId = $init['job_id'];
+        $dir = $this->jobDir($jobId);
+        $dest = $dir . DIRECTORY_SEPARATOR . 'upload.bin';
+        if (!@copy($sourcePath, $dest)) {
+            throw new RuntimeException('Unable to stage local SQL file.');
+        }
+        return $init;
+    }
+
+    /**
+     * @return array{bytes_read: int, total_bytes: int, percent: float, statements_ok: int, statements_failed: int, errors: array, done: bool}
+     */
+    public function executeStep(DatabaseDriverInterface $driver, string $jobId, array $options = []): array
+    {
+        $dir = $this->assertJobDir($jobId);
+        $meta = $this->loadMeta($jobId);
+        $sqlPath = $dir . DIRECTORY_SEPARATOR . 'source.sql';
+
+        if (empty($meta['prepared'])) {
+            $this->unpackUpload($dir, (string) ($meta['filename'] ?? 'import.sql'), $sqlPath);
+            clearstatcache(true, $sqlPath);
+            $meta['total_bytes'] = is_file($sqlPath) ? (int) filesize($sqlPath) : 0;
+            $meta['prepared'] = true;
+            $this->saveMeta($jobId, $meta);
+        }
+
+        $totalBytes = (int) ($meta['total_bytes'] ?? 0);
+        if ($totalBytes === 0) {
+            $this->cleanupJob($jobId);
+            return [
+                'bytes_read' => 0,
+                'total_bytes' => 0,
+                'percent' => 100.0,
+                'statements_ok' => (int) $meta['statements_ok'],
+                'statements_failed' => (int) $meta['statements_failed'],
+                'errors' => $meta['errors'],
+                'done' => true,
+            ];
+        }
+
+        $fp = fopen($sqlPath, 'rb');
+        if ($fp === false) {
+            throw new RuntimeException('Unable to open prepared SQL file.');
+        }
+
+        $engine = $driver->getEngine();
+        $backslashEscapes = ($engine === SqlDialect::ENGINE_MYSQL);
+        $lexer = new SqlLexer($backslashEscapes);
+        $offset = (int) ($meta['offset'] ?? 0);
+        $delimiter = (string) ($meta['delimiter'] ?? ';');
+        $continueOnError = !empty($options['continue_on_error']);
+        $disableFk = !empty($options['disable_fk_checks']);
+        $wrapTx = !empty($options['wrap_transaction']);
+
+        $startMs = microtime(true);
+        $timeBudgetMs = isset($options['time_budget_ms']) ? (float) $options['time_budget_ms'] : 4000.0;
+        $maxStatements = isset($options['max_statements']) ? max(1, (int) $options['max_statements']) : 100;
+        $eof = false;
+
+        try {
+            if ($disableFk) {
+                if ($engine === SqlDialect::ENGINE_MYSQL) {
+                    $driver->executeRawQuery('SET FOREIGN_KEY_CHECKS=0');
+                } elseif ($engine === SqlDialect::ENGINE_SQLITE) {
+                    $driver->executeRawQuery('PRAGMA foreign_keys = OFF');
+                }
+            }
+            if ($wrapTx) {
+                $driver->executeRawQuery('BEGIN');
+            }
+
+            $batch = $lexer->lexFileChunk($fp, $offset, $maxStatements, 65536, $delimiter);
+            $delimiter = $batch['delimiter'];
+            $nextOffset = $batch['nextOffset'];
+            $eof = $batch['eof'];
+            $statementOffsets = isset($batch['statement_offsets']) && is_array($batch['statement_offsets'])
+                ? $batch['statement_offsets']
+                : [];
+            $lastExecutedIdx = -1;
+            $stoppedEarly = false;
+
+            foreach ($batch['statements'] as $idx => $stmtSql) {
+                if ($idx > 0 && (microtime(true) - $startMs) * 1000.0 > $timeBudgetMs) {
+                    $stoppedEarly = true;
+                    break;
+                }
+                if (!empty($options['locked_db'])) {
+                    SsoManager::assertSqlAllowedWhenLocked($stmtSql, (string) $options['locked_db']);
+                }
+                try {
+                    $driver->executeRawQuery($stmtSql);
+                    $meta['statements_ok']++;
+                } catch (Throwable $e) {
+                    $meta['statements_failed']++;
+                    if (count($meta['errors']) < 25) {
+                        $meta['errors'][] = $e->getMessage();
+                    }
+                    if (!$continueOnError) {
+                        if ($wrapTx) {
+                            try {
+                                $driver->executeRawQuery('ROLLBACK');
+                            } catch (Throwable $ignored) {
+                            }
+                        }
+                        fclose($fp);
+                        $this->cleanupJob($jobId);
+                        throw $e;
+                    }
+                }
+                $lastExecutedIdx = (int) $idx;
+            }
+
+            if ($stoppedEarly && $lastExecutedIdx >= 0 && isset($statementOffsets[$lastExecutedIdx])) {
+                $nextOffset = (int) $statementOffsets[$lastExecutedIdx]['end_offset'];
+                $delimiter = (string) $statementOffsets[$lastExecutedIdx]['delimiter'];
+                $eof = false;
+            }
+
+            if ($wrapTx) {
+                $driver->executeRawQuery('COMMIT');
+            }
+            if ($disableFk) {
+                if ($engine === SqlDialect::ENGINE_MYSQL) {
+                    $driver->executeRawQuery('SET FOREIGN_KEY_CHECKS=1');
+                } elseif ($engine === SqlDialect::ENGINE_SQLITE) {
+                    $driver->executeRawQuery('PRAGMA foreign_keys = ON');
+                }
+            }
+        } finally {
+            if (is_resource($fp)) {
+                fclose($fp);
+            }
+        }
+
+        $meta['offset'] = $nextOffset;
+        $meta['delimiter'] = $delimiter;
+        $this->saveMeta($jobId, $meta);
+
+        $percent = $totalBytes > 0 ? min(100.0, round(($nextOffset / $totalBytes) * 100.0, 1)) : 100.0;
+        if ($eof) {
+            $this->cleanupJob($jobId);
+        }
+
+        return [
+            'bytes_read' => $nextOffset,
+            'total_bytes' => $totalBytes,
+            'percent' => $eof ? 100.0 : $percent,
+            'statements_ok' => (int) $meta['statements_ok'],
+            'statements_failed' => (int) $meta['statements_failed'],
+            'errors' => $meta['errors'],
+            'done' => $eof,
+        ];
+    }
+
+    public function abortJob(string $jobId): void
+    {
+        $this->cleanupJob($jobId);
+    }
+
+    private function unpackUpload(string $dir, string $filename, string $sqlPath): void
+    {
+        $rawPath = $dir . DIRECTORY_SEPARATOR . 'upload.bin';
+        if (!is_file($rawPath)) {
+            throw new RuntimeException('No uploaded data found for import job.');
+        }
+        $lower = strtolower($filename);
+        if (substr($lower, -3) === '.gz') {
+            $gz = @gzopen($rawPath, 'rb');
+            if ($gz === false) {
+                throw new RuntimeException('Unable to open gzip import archive.');
+            }
+            $out = fopen($sqlPath, 'wb');
+            if ($out === false) {
+                gzclose($gz);
+                throw new RuntimeException('Unable to write unpacked SQL file.');
+            }
+            while (!gzeof($gz)) {
+                $buf = gzread($gz, 65536);
+                if ($buf === false) {
+                    break;
+                }
+                fwrite($out, $buf);
+            }
+            gzclose($gz);
+            fclose($out);
+            @unlink($rawPath);
+            return;
+        }
+
+        if (substr($lower, -4) === '.zip') {
+            if (!class_exists('ZipArchive')) {
+                throw new RuntimeException('ZipArchive extension is not available.');
+            }
+            $zip = new ZipArchive();
+            if ($zip->open($rawPath) !== true) {
+                throw new RuntimeException('Unable to open ZIP import archive.');
+            }
+            $targetEntry = null;
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $entryName = (string) $zip->getNameIndex($i);
+                if (!PathGuard::isSafeZipEntry($entryName)) {
+                    $zip->close();
+                    throw new RuntimeException('Unsafe ZIP entry path rejected: ' . $entryName);
+                }
+                if (substr(strtolower($entryName), -4) === '.sql' && $targetEntry === null) {
+                    $targetEntry = $entryName;
+                }
+            }
+            if ($targetEntry === null) {
+                $zip->close();
+                throw new RuntimeException('No .sql file found inside ZIP archive.');
+            }
+            $stream = $zip->getStream($targetEntry);
+            if ($stream === false) {
+                $zip->close();
+                throw new RuntimeException('Unable to read .sql entry from ZIP archive.');
+            }
+            $out = fopen($sqlPath, 'wb');
+            if ($out === false) {
+                fclose($stream);
+                $zip->close();
+                throw new RuntimeException('Unable to write unpacked SQL file.');
+            }
+            while (!feof($stream)) {
+                $buf = fread($stream, 65536);
+                if ($buf === false || $buf === '') {
+                    break;
+                }
+                fwrite($out, $buf);
+            }
+            fclose($stream);
+            fclose($out);
+            $zip->close();
+            @unlink($rawPath);
+            return;
+        }
+
+        if (!@rename($rawPath, $sqlPath)) {
+            throw new RuntimeException('Unable to stage SQL file.');
+        }
+    }
+
+    private function jobDir(string $jobId): string
+    {
+        if (preg_match('/^[a-f0-9]{24}$/', $jobId) !== 1) {
+            throw new InvalidArgumentException('Invalid import job_id.');
+        }
+        $tmp = $this->config->resolveTempDir();
+        if ($tmp === '') {
+            throw new RuntimeException('No writable temporary directory available.');
+        }
+        return $tmp . DIRECTORY_SEPARATOR . 'dd_imp_' . $jobId;
+    }
+
+    private function assertJobDir(string $jobId): string
+    {
+        $dir = $this->jobDir($jobId);
+        if (!is_dir($dir)) {
+            throw new InvalidArgumentException('Import job not found or expired.');
+        }
+        return $dir;
+    }
+
+    private function loadMeta(string $jobId): array
+    {
+        $path = $this->assertJobDir($jobId) . DIRECTORY_SEPARATOR . 'meta.json';
+        $raw = @file_get_contents($path);
+        $decoded = is_string($raw) ? json_decode($raw, true) : null;
+        if (!is_array($decoded)) {
+            throw new RuntimeException('Corrupt import job metadata.');
+        }
+        return $decoded;
+    }
+
+    private function saveMeta(string $jobId, array $meta): void
+    {
+        $path = $this->jobDir($jobId) . DIRECTORY_SEPARATOR . 'meta.json';
+        file_put_contents($path, json_encode($meta, JSON_INVALID_UTF8_SUBSTITUTE));
+    }
+
+    private function cleanupJob(string $jobId): void
+    {
+        try {
+            $dir = $this->jobDir($jobId);
+        } catch (Throwable $e) {
+            return;
+        }
+        if (!is_dir($dir)) {
+            return;
+        }
+        foreach (['upload.bin', 'source.sql', 'meta.json'] as $f) {
+            $p = $dir . DIRECTORY_SEPARATOR . $f;
+            if (is_file($p)) {
+                @unlink($p);
+            }
+        }
+        @rmdir($dir);
+    }
+
+    private function cleanupStaleJobs(): void
+    {
+        $tmp = $this->config->resolveTempDir();
+        if ($tmp === '') {
+            return;
+        }
+        $entries = @scandir($tmp);
+        if (!is_array($entries)) {
+            return;
+        }
+        $cutoff = time() - 3600;
+        foreach ($entries as $entry) {
+            if (strpos($entry, 'dd_imp_') !== 0) {
+                continue;
+            }
+            $full = $tmp . DIRECTORY_SEPARATOR . $entry;
+            if (is_dir($full) && (int) @filemtime($full) < $cutoff) {
+                $id = substr($entry, 8);
+                $this->cleanupJob($id);
+            }
+        }
+    }
+}
+
+/**
+ * Unbuffered multi-format streaming exporter (SQL, CSV, TSV, JSON, XML,
+ * YAML, Markdown, PHP Array) with optional .gz / .zip compression.
+ */
+final class StreamingExportService
+{
+    private ConfigResolver $config;
+
+    public function __construct(ConfigResolver $config)
+    {
+        $this->config = $config;
+    }
+
+    /**
+     * @param string[] $tables
+     * @param array $options format, compression, structure, data, drop_if_exists, bom, formula_guard
+     */
+    public function streamExport(DatabaseDriverInterface $driver, string $db, array $tables, array $options = [], ?string $schema = null): void
+    {
+        $format = strtolower((string) ($options['format'] ?? 'sql'));
+        $compression = strtolower((string) ($options['compression'] ?? 'none'));
+        $ext = $format === 'markdown' ? 'md' : $format;
+        $baseName = ($db !== '' ? preg_replace('/[^A-Za-z0-9_.-]/', '_', $db) : 'export') . '.' . $ext;
+
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+
+        if ($compression === 'zip') {
+            if (!class_exists('ZipArchive')) {
+                throw new RuntimeException('ZipArchive extension is not available.');
+            }
+            $tmp = $this->config->resolveTempDir();
+            if ($tmp === '') {
+                throw new RuntimeException('No writable temporary directory available.');
+            }
+            $tmpFile = $tmp . DIRECTORY_SEPARATOR . 'dd_exp_' . bin2hex(random_bytes(8)) . '.sql.tmp';
+            $tmpZip = $tmpFile . '.zip';
+            $fp = fopen($tmpFile, 'wb');
+            if ($fp === false) {
+                throw new RuntimeException('Unable to open temp export stream.');
+            }
+            $this->writeFormatted($driver, $db, $tables, $format, $options, $schema, 'file', $fp);
+            fclose($fp);
+
+            $zip = new ZipArchive();
+            if ($zip->open($tmpZip, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+                @unlink($tmpFile);
+                throw new RuntimeException('Unable to create export ZIP archive.');
+            }
+            $zip->addFile($tmpFile, $baseName);
+            $zip->close();
+            @unlink($tmpFile);
+
+            header('Content-Type: application/zip');
+            header('Content-Disposition: attachment; filename="' . $baseName . '.zip"');
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Length: ' . (string) filesize($tmpZip));
+            $zfp = fopen($tmpZip, 'rb');
+            if ($zfp !== false) {
+                while (!feof($zfp)) {
+                    echo fread($zfp, 65536);
+                }
+                fclose($zfp);
+            }
+            @unlink($tmpZip);
+            return;
+        }
+
+        if ($compression === 'gz') {
+            header('Content-Type: application/gzip');
+            header('Content-Disposition: attachment; filename="' . $baseName . '.gz"');
+            header('X-Content-Type-Options: nosniff');
+            $gz = gzopen('php://output', 'wb9');
+            if ($gz === false) {
+                throw new RuntimeException('Unable to open gzip output stream.');
+            }
+            $this->writeFormatted($driver, $db, $tables, $format, $options, $schema, 'gz', $gz);
+            gzclose($gz);
+            return;
+        }
+
+        $mime = 'text/plain; charset=UTF-8';
+        if ($format === 'csv') {
+            $mime = 'text/csv; charset=UTF-8';
+        } elseif ($format === 'json') {
+            $mime = 'application/json; charset=UTF-8';
+        } elseif ($format === 'xml') {
+            $mime = 'application/xml; charset=UTF-8';
+        }
+        header('Content-Type: ' . $mime);
+        header('Content-Disposition: attachment; filename="' . $baseName . '"');
+        header('X-Content-Type-Options: nosniff');
+
+        $this->writeFormatted($driver, $db, $tables, $format, $options, $schema, 'echo', null);
+    }
+
+    /**
+     * @param resource|null $sinkHandle
+     */
+    private function emitExportChunk(string $sinkType, $sinkHandle, string $chunk): void
+    {
+        if ($sinkType === 'file' && is_resource($sinkHandle)) {
+            fwrite($sinkHandle, $chunk);
+        } elseif ($sinkType === 'gz' && is_resource($sinkHandle)) {
+            gzwrite($sinkHandle, $chunk);
+        } else {
+            echo $chunk;
+        }
+    }
+
+    /**
+     * @param resource|null $sinkHandle
+     */
+    private function writeFormatted(DatabaseDriverInterface $driver, string $db, array $tables, string $format, array $options, ?string $schema, string $sinkType, $sinkHandle): void
+    {
+        $engine = $driver->getEngine();
+        $includeStruct = array_key_exists('structure', $options) ? (bool) $options['structure'] : true;
+        $includeData = array_key_exists('data', $options) ? (bool) $options['data'] : true;
+        $dropIfExists = !empty($options['drop_if_exists']);
+        $bom = !empty($options['bom']);
+        $formulaGuard = !empty($options['formula_guard']);
+
+        if ($format === 'csv' && $bom) {
+            $this->emitExportChunk($sinkType, $sinkHandle, "\xEF\xBB\xBF");
+        } elseif ($format === 'json') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "{\n");
+        } elseif ($format === 'xml') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<database name=\"" . htmlspecialchars($db, ENT_XML1, 'UTF-8') . "\">\n");
+        } elseif ($format === 'php') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "<?php\nreturn [\n");
+        } elseif ($format === 'sql') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "-- DataDock Streaming SQL Export (" . $engine . ")\n");
+            if ($engine === SqlDialect::ENGINE_MYSQL) {
+                $this->emitExportChunk($sinkType, $sinkHandle, "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n\n");
+            }
+        }
+
+        $tIdx = 0;
+        $tCount = count($tables);
+        foreach ($tables as $table) {
+            $tName = (string) $table;
+            if ($schema !== null && $schema !== '' && $engine === SqlDialect::ENGINE_POSTGRESQL) {
+                $qTable = SqlDialect::quoteQualifiedIdentifier([$schema, $tName], $engine);
+            } elseif ($db !== '' && $engine === SqlDialect::ENGINE_MYSQL) {
+                $qTable = SqlDialect::quoteQualifiedIdentifier([$db, $tName], $engine);
+            } else {
+                $qTable = SqlDialect::quoteIdentifier($tName, $engine);
+            }
+
+            if ($format === 'sql') {
+                if ($includeStruct) {
+                    if ($dropIfExists) {
+                        $this->emitExportChunk($sinkType, $sinkHandle, 'DROP TABLE IF EXISTS ' . $qTable . ";\n");
+                    }
+                    $ddl = $driver->getTableDdl($db, $tName, $schema);
+                    if ($ddl !== '') {
+                        $this->emitExportChunk($sinkType, $sinkHandle, rtrim($ddl, "; \r\n") . ";\n\n");
+                    }
+                }
+                if ($includeData) {
+                    $batch = [];
+                    $colNames = null;
+                    foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                        if ($colNames === null) {
+                            $colNames = array_keys($row);
+                        }
+                        $vals = [];
+                        foreach ($colNames as $cn) {
+                            $vals[] = $driver->quoteValue($row[$cn] ?? null);
+                        }
+                        $batch[] = '(' . implode(', ', $vals) . ')';
+                        if (count($batch) >= 250) {
+                            $qCols = array_map(function ($c) use ($engine) {
+                                return SqlDialect::quoteIdentifier((string) $c, $engine);
+                            }, $colNames);
+                            $this->emitExportChunk($sinkType, $sinkHandle, 'INSERT INTO ' . $qTable . ' (' . implode(', ', $qCols) . ") VALUES\n  " . implode(",\n  ", $batch) . ";\n");
+                            $batch = [];
+                        }
+                    }
+                    if ($batch !== [] && $colNames !== null) {
+                        $qCols = array_map(function ($c) use ($engine) {
+                            return SqlDialect::quoteIdentifier((string) $c, $engine);
+                        }, $colNames);
+                        $this->emitExportChunk($sinkType, $sinkHandle, 'INSERT INTO ' . $qTable . ' (' . implode(', ', $qCols) . ") VALUES\n  " . implode(",\n  ", $batch) . ";\n\n");
+                    }
+                }
+            } elseif ($format === 'csv' || $format === 'tsv') {
+                $sep = $format === 'tsv' ? "\t" : ',';
+                $headerDone = false;
+                foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                    if (!$headerDone) {
+                        $this->emitExportChunk($sinkType, $sinkHandle, $this->formatCsvLine(array_keys($row), $sep, false));
+                        $headerDone = true;
+                    }
+                    $this->emitExportChunk($sinkType, $sinkHandle, $this->formatCsvLine(array_values($row), $sep, $formulaGuard));
+                }
+            } elseif ($format === 'json') {
+                $this->emitExportChunk($sinkType, $sinkHandle, '  ' . json_encode($tName) . ": [\n");
+                $firstRow = true;
+                foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                    $this->emitExportChunk($sinkType, $sinkHandle, ($firstRow ? '    ' : ",\n    ") . json_encode($row, JSON_INVALID_UTF8_SUBSTITUTE));
+                    $firstRow = false;
+                }
+                $this->emitExportChunk($sinkType, $sinkHandle, "\n  ]" . ($tIdx + 1 < $tCount ? ",\n" : "\n"));
+            } elseif ($format === 'xml') {
+                $this->emitExportChunk($sinkType, $sinkHandle, '  <table name="' . htmlspecialchars($tName, ENT_XML1, 'UTF-8') . "\">\n");
+                foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                    $this->emitExportChunk($sinkType, $sinkHandle, "    <row>\n");
+                    foreach ($row as $k => $v) {
+                        $valStr = $v === null ? '' : htmlspecialchars((string) $v, ENT_XML1, 'UTF-8');
+                        $nullAttr = $v === null ? ' nil="true"' : '';
+                        $this->emitExportChunk($sinkType, $sinkHandle, '      <col name="' . htmlspecialchars((string) $k, ENT_XML1, 'UTF-8') . '"' . $nullAttr . '>' . $valStr . "</col>\n");
+                    }
+                    $this->emitExportChunk($sinkType, $sinkHandle, "    </row>\n");
+                }
+                $this->emitExportChunk($sinkType, $sinkHandle, "  </table>\n");
+            } elseif ($format === 'yaml') {
+                $this->emitExportChunk($sinkType, $sinkHandle, $tName . ":\n");
+                foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                    $first = true;
+                    foreach ($row as $k => $v) {
+                        $prefix = $first ? '  - ' : '    ';
+                        $valYaml = $v === null ? 'null' : json_encode((string) $v, JSON_INVALID_UTF8_SUBSTITUTE);
+                        $this->emitExportChunk($sinkType, $sinkHandle, $prefix . $k . ': ' . $valYaml . "\n");
+                        $first = false;
+                    }
+                }
+            } elseif ($format === 'markdown') {
+                $this->emitExportChunk($sinkType, $sinkHandle, '## ' . $tName . "\n\n");
+                $headerDone = false;
+                foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                    if (!$headerDone) {
+                        $cols = array_keys($row);
+                        $this->emitExportChunk($sinkType, $sinkHandle, '| ' . implode(' | ', $cols) . " |\n");
+                        $this->emitExportChunk($sinkType, $sinkHandle, '| ' . implode(' | ', array_fill(0, count($cols), '---')) . " |\n");
+                        $headerDone = true;
+                    }
+                    $cells = array_map(function ($v) {
+                        return $v === null ? '*NULL*' : str_replace(['|', "\n"], ['\|', ' '], (string) $v);
+                    }, array_values($row));
+                    $this->emitExportChunk($sinkType, $sinkHandle, '| ' . implode(' | ', $cells) . " |\n");
+                }
+                $this->emitExportChunk($sinkType, $sinkHandle, "\n");
+            } elseif ($format === 'php') {
+                $this->emitExportChunk($sinkType, $sinkHandle, '  ' . var_export($tName, true) . " => [\n");
+                foreach ($driver->iterateUnbuffered('SELECT * FROM ' . $qTable) as $row) {
+                    $this->emitExportChunk($sinkType, $sinkHandle, '    ' . var_export($row, true) . ",\n");
+                }
+                $this->emitExportChunk($sinkType, $sinkHandle, "  ],\n");
+            }
+            $tIdx++;
+        }
+
+        if ($format === 'json') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "}\n");
+        } elseif ($format === 'xml') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "</database>\n");
+        } elseif ($format === 'php') {
+            $this->emitExportChunk($sinkType, $sinkHandle, "];\n");
+        } elseif ($format === 'sql' && $engine === SqlDialect::ENGINE_MYSQL) {
+            $this->emitExportChunk($sinkType, $sinkHandle, "SET FOREIGN_KEY_CHECKS=1;\n");
+        }
+    }
+
+    private function formatCsvLine(array $fields, string $sep, bool $formulaGuard): string
+    {
+        $escaped = [];
+        foreach ($fields as $f) {
+            if ($f === null) {
+                $escaped[] = '';
+                continue;
+            }
+            $s = (string) $f;
+            if ($formulaGuard && $s !== '' && in_array($s[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+                $s = "'" . $s;
+            }
+            if (strpos($s, $sep) !== false || strpos($s, '"') !== false || strpos($s, "\n") !== false || strpos($s, "\r") !== false) {
+                $s = '"' . str_replace('"', '""', $s) . '"';
+            }
+            $escaped[] = $s;
+        }
+        return implode($sep, $escaped) . "\r\n";
+    }
+}
+
+/**
+ * Server health, processlist, variables, storage engines, collations, and
+ * replication diagnostics with graceful shared-hosting permission degradation.
+ */
+final class ServerMonitorService
+{
+    /**
+     * @return array
+     */
+    public function getSnapshot(DatabaseDriverInterface $driver, string $db, ?string $schema = null): array
+    {
+        $engine = $driver->getEngine();
+        $restricted = [];
+        $kpis = [];
+        $processlist = [];
+        $variables = [];
+        $engines = [];
+        $collations = [];
+        $replication = [];
+
+        if ($engine === SqlDialect::ENGINE_SQLITE) {
+            $pragmas = ['page_count', 'page_size', 'freelist_count', 'journal_mode', 'foreign_keys', 'cache_size', 'synchronous', 'wal_autocheckpoint'];
+            $vals = [];
+            foreach ($pragmas as $p) {
+                try {
+                    $res = $driver->executeRawQuery('PRAGMA ' . $p);
+                    $val = $res['rows'][0][$p] ?? (isset($res['rows'][0]) ? reset($res['rows'][0]) : '');
+                    $vals[$p] = (string) $val;
+                    $variables[] = ['name' => $p, 'value' => (string) $val];
+                } catch (Throwable $e) {
+                    $restricted[] = 'PRAGMA ' . $p . ': ' . $e->getMessage();
+                }
+            }
+            $pageCount = (int) ($vals['page_count'] ?? 0);
+            $pageSize = (int) ($vals['page_size'] ?? 0);
+            $freelist = (int) ($vals['freelist_count'] ?? 0);
+            $kpis = [
+                'database_size_bytes' => $pageCount * $pageSize,
+                'page_size' => $pageSize,
+                'freelist_pages' => $freelist,
+                'journal_mode' => (string) ($vals['journal_mode'] ?? ''),
+                'foreign_keys' => (string) ($vals['foreign_keys'] ?? ''),
+            ];
+            return [
+                'engine' => $engine,
+                'kpis' => $kpis,
+                'processlist' => [],
+                'variables' => $variables,
+                'engines' => [['engine' => 'SQLite 3', 'support' => 'DEFAULT']],
+                'collations' => [['collation' => 'BINARY'], ['collation' => 'NOCASE'], ['collation' => 'RTRIM']],
+                'replication' => [],
+                'restricted' => $restricted,
+            ];
+        }
+
+        if ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+            try {
+                $processlist = $driver->executeRawQuery('SELECT pid, usename AS user, datname AS db, state, query, backend_start FROM pg_stat_activity ORDER BY pid')['rows'];
+            } catch (Throwable $e) {
+                $restricted[] = 'pg_stat_activity: ' . $e->getMessage();
+            }
+            try {
+                $variables = $driver->executeRawQuery('SELECT name, setting AS value, context FROM pg_settings ORDER BY name LIMIT 300')['rows'];
+            } catch (Throwable $e) {
+                $restricted[] = 'pg_settings: ' . $e->getMessage();
+            }
+            try {
+                $stat = $driver->executeRawQuery('SELECT numbackends, xact_commit, xact_rollback, blks_read, blks_hit FROM pg_stat_database WHERE datname = current_database()')['rows'];
+                if (isset($stat[0])) {
+                    $kpis = $stat[0];
+                }
+            } catch (Throwable $e) {
+                $restricted[] = 'pg_stat_database: ' . $e->getMessage();
+            }
+            return [
+                'engine' => $engine,
+                'kpis' => $kpis,
+                'processlist' => $processlist,
+                'variables' => $variables,
+                'engines' => [['engine' => 'PostgreSQL Heap/MVCC', 'support' => 'DEFAULT']],
+                'collations' => [],
+                'replication' => [],
+                'restricted' => $restricted,
+            ];
+        }
+
+        // MySQL / MariaDB
+        try {
+            $processlist = $driver->executeRawQuery('SHOW FULL PROCESSLIST')['rows'];
+        } catch (Throwable $e) {
+            $restricted[] = 'SHOW FULL PROCESSLIST: ' . $e->getMessage();
+        }
+        try {
+            $statusRows = $driver->executeRawQuery('SHOW GLOBAL STATUS')['rows'];
+            $statusMap = [];
+            foreach ($statusRows as $sr) {
+                $k = (string) ($sr['Variable_name'] ?? '');
+                if ($k !== '') {
+                    $statusMap[$k] = (string) ($sr['Value'] ?? '');
+                }
+            }
+            $kpis = [
+                'uptime_sec' => (int) ($statusMap['Uptime'] ?? 0),
+                'threads_connected' => (int) ($statusMap['Threads_connected'] ?? 0),
+                'questions' => (int) ($statusMap['Questions'] ?? 0),
+                'slow_queries' => (int) ($statusMap['Slow_queries'] ?? 0),
+                'innodb_buffer_pool_reads' => (int) ($statusMap['Innodb_buffer_pool_reads'] ?? 0),
+                'innodb_buffer_pool_read_requests' => (int) ($statusMap['Innodb_buffer_pool_read_requests'] ?? 0),
+            ];
+        } catch (Throwable $e) {
+            $restricted[] = 'SHOW GLOBAL STATUS: ' . $e->getMessage();
+        }
+        try {
+            $varRows = $driver->executeRawQuery('SHOW GLOBAL VARIABLES')['rows'];
+            foreach ($varRows as $vr) {
+                $variables[] = [
+                    'name' => (string) ($vr['Variable_name'] ?? ''),
+                    'value' => (string) ($vr['Value'] ?? ''),
+                ];
+            }
+        } catch (Throwable $e) {
+            $restricted[] = 'SHOW GLOBAL VARIABLES: ' . $e->getMessage();
+        }
+        try {
+            $engines = $driver->executeRawQuery('SHOW ENGINES')['rows'];
+        } catch (Throwable $e) {
+            $restricted[] = 'SHOW ENGINES: ' . $e->getMessage();
+        }
+        try {
+            $collations = $driver->executeRawQuery('SHOW COLLATION')['rows'];
+        } catch (Throwable $e) {
+            $restricted[] = 'SHOW COLLATION: ' . $e->getMessage();
+        }
+        try {
+            $replication = $driver->executeRawQuery('SHOW REPLICA STATUS')['rows'];
+        } catch (Throwable $e) {
+            try {
+                $replication = $driver->executeRawQuery('SHOW SLAVE STATUS')['rows'];
+            } catch (Throwable $e2) {
+                $restricted[] = 'Replication status: ' . $e2->getMessage();
+            }
+        }
+
+        return [
+            'engine' => $engine,
+            'kpis' => $kpis,
+            'processlist' => $processlist,
+            'variables' => $variables,
+            'engines' => $engines,
+            'collations' => $collations,
+            'replication' => $replication,
+            'restricted' => $restricted,
+        ];
+    }
+
+    public function killProcess(DatabaseDriverInterface $driver, int $pid, string $kind = 'query'): array
+    {
+        $engine = $driver->getEngine();
+        if ($pid <= 0) {
+            throw new InvalidArgumentException('Valid process ID is required.');
+        }
+        if ($engine === SqlDialect::ENGINE_MYSQL) {
+            $cmd = strtolower($kind) === 'connection' ? 'KILL ' . $pid : 'KILL QUERY ' . $pid;
+            $driver->executeRawQuery($cmd);
+            return ['ok' => true, 'message' => $cmd . ' executed.'];
+        }
+        if ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+            $fn = strtolower($kind) === 'connection' ? 'pg_terminate_backend' : 'pg_cancel_backend';
+            $driver->executeRawQuery('SELECT ' . $fn . '(' . $pid . ')');
+            return ['ok' => true, 'message' => $fn . '(' . $pid . ') executed.'];
+        }
+        throw new InvalidArgumentException('Process termination is not applicable for SQLite.');
+    }
+
+    public function setVariable(DatabaseDriverInterface $driver, string $name, string $value, string $scope = 'SESSION'): void
+    {
+        if (preg_match('/^[A-Za-z0-9_]+$/', $name) !== 1) {
+            throw new InvalidArgumentException('Invalid variable name.');
+        }
+        $engine = $driver->getEngine();
+        $quotedVal = $driver->quoteValue($value);
+        if ($engine === SqlDialect::ENGINE_MYSQL) {
+            $sc = strtoupper($scope) === 'GLOBAL' ? 'GLOBAL' : 'SESSION';
+            $driver->executeRawQuery('SET ' . $sc . ' ' . $name . ' = ' . $quotedVal);
+            return;
+        }
+        if ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+            $driver->executeRawQuery('SET ' . $name . ' = ' . $quotedVal);
+            return;
+        }
+        throw new InvalidArgumentException('Setting variables is not supported via SET in SQLite.');
+    }
+}
+
