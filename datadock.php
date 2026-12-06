@@ -6032,3 +6032,816 @@ final class ServerMonitorService
     }
 }
 
+final class DataDockController
+{
+    private ConfigResolver $config;
+    private AuthManager $auth;
+    private CredentialVault $vault;
+
+    public function __construct(ConfigResolver $config, AuthManager $auth, CredentialVault $vault)
+    {
+        $this->config = $config;
+        $this->auth = $auth;
+        $this->vault = $vault;
+    }
+
+    public function handle(): void
+    {
+        date_default_timezone_set($this->config->getTimezone());
+        $this->sendSecurityHeaders();
+
+        $isHttps = $this->isHttps();
+        $this->auth->startSession($isHttps);
+        if ($this->auth->isAuthenticated()) {
+            $remember = ($_SESSION['dd_remember'] ?? false) === true;
+            $this->vault->ensureKeyCookie($isHttps, $remember);
+        }
+
+        $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+        if ($method === 'GET' && isset($_GET['sso']) && trim((string) $_GET['sso']) !== '') {
+            $this->handleSsoRedeem((string) $_GET['sso'], $isHttps, false);
+            return;
+        }
+        if ($method === 'POST' && isset($_POST['sso_token']) && trim((string) $_POST['sso_token']) !== '') {
+            $this->handleSsoRedeem((string) $_POST['sso_token'], $isHttps, true);
+            return;
+        }
+        if ($method === 'POST') {
+            $this->handlePost($isHttps);
+            return;
+        }
+
+        $this->handleGet();
+    }
+
+    private function getLockedDb(): string
+    {
+        return trim((string) ($_SESSION['dd_locked_db'] ?? ''));
+    }
+
+    /**
+     * @param array $profile
+     */
+    private function resolveTargetDatabase(array $profile): string
+    {
+        $database = $this->postString('database', $this->postString('db', (string) ($profile['database'] ?? '')));
+        $lockedDb = $this->getLockedDb();
+        if ($lockedDb !== '') {
+            if ($database !== '' && $database !== $lockedDb) {
+                throw new LockedDatabaseException('Access denied outside locked database.');
+            }
+            return $lockedDb;
+        }
+        return $database;
+    }
+
+    private function jsonErrorResponse(Throwable $e): void
+    {
+        $status = ($e instanceof LockedDatabaseException) ? 403 : 400;
+        $this->jsonResponse($status, ['ok' => false, 'error' => $e->getMessage()]);
+    }
+
+    private function handleSsoRedeem(string $token, bool $isHttps, bool $asJson): void
+    {
+        if ($this->config->isAppAuthEnabled()) {
+            $this->ssoReject($asJson, 'SSO login requires DATADOCK_APP_AUTH=0.');
+            return;
+        }
+        $secret = $this->config->getSsoSecret();
+        if ($secret === '') {
+            $this->ssoReject($asJson, 'SSO secret is not configured.');
+            return;
+        }
+
+        try {
+            $sso = new SsoManager();
+            $payload = $sso->redeemToken($token, $secret, $this->config->resolveTempDir());
+            $engine = SqlDialect::normalizeEngine((string) ($payload['engine'] ?? 'mysql'));
+            $database = trim((string) ($payload['database'] ?? ''));
+            $username = trim((string) ($payload['username'] ?? ''));
+            $password = (string) ($payload['password'] ?? '');
+            if ($database === '' || $username === '') {
+                throw new InvalidArgumentException('SSO payload requires username and database.');
+            }
+
+            $lockedRaw = $payload['locked_db'] ?? false;
+            $lockedDb = '';
+            if (is_string($lockedRaw) && trim($lockedRaw) !== '') {
+                $lockedDb = trim($lockedRaw);
+            } elseif ($lockedRaw === true) {
+                $lockedDb = $database;
+            }
+
+            $profile = [
+                'engine' => $engine,
+                'label' => $database,
+                'host' => trim((string) ($payload['host'] ?? '')),
+                'port' => (int) ($payload['port'] ?? 0),
+                'socket' => trim((string) ($payload['socket'] ?? '')),
+                'database' => $database,
+                'schema' => trim((string) ($payload['schema'] ?? '')),
+                'username' => $username,
+                'ssl' => !empty($payload['ssl']),
+                'sslmode' => trim((string) ($payload['sslmode'] ?? '')),
+                'ssl_ca' => trim((string) ($payload['ssl_ca'] ?? '')),
+            ];
+
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_regenerate_id(true);
+            }
+            $this->vault->ensureKeyCookie($isHttps);
+            $connId = 'sso-' . substr(bin2hex(random_bytes(4)), 0, 8);
+            $this->vault->storeConnection($connId, $profile, $password, $isHttps);
+            $_SESSION['dd_active_connection'] = $connId;
+            $_SESSION['dd_locked_db'] = $lockedDb;
+
+            if ($asJson) {
+                $this->jsonResponse(200, [
+                    'ok' => true,
+                    'state' => 'workspace',
+                    'connection_id' => $connId,
+                    'locked_db' => $lockedDb,
+                    'csrf_token' => $this->auth->getCsrfToken(),
+                ]);
+                return;
+            }
+            http_response_code(303);
+            header('Location: ' . $this->selfUrl());
+        } catch (Throwable $e) {
+            $this->ssoReject($asJson, $e->getMessage());
+        }
+    }
+
+    private function ssoReject(bool $asJson, string $message): void
+    {
+        if ($asJson) {
+            $this->jsonResponse(403, ['ok' => false, 'error' => $message]);
+            return;
+        }
+        http_response_code(403);
+        header('Content-Type: text/html; charset=UTF-8');
+        echo '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>403 Forbidden</title></head>'
+            . '<body><h1>403 Forbidden</h1><p>' . $this->esc($message) . '</p></body></html>';
+    }
+
+    private function handlePost(bool $isHttps): void
+    {
+        $action = (string) ($_POST['action'] ?? '');
+        $csrf = (string) ($_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+        if (!$this->auth->validateCsrf($csrf)) {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Invalid CSRF token.']);
+            return;
+        }
+
+        switch ($action) {
+            case 'setup':
+                $this->postSetup($isHttps);
+                return;
+            case 'login':
+                $this->postLogin($isHttps);
+                return;
+            case 'logout':
+                $this->auth->logout();
+                $this->jsonResponse(200, ['ok' => true, 'state' => $this->resolveViewState()]);
+                return;
+            case 'change_password':
+                $this->postChangePassword();
+                return;
+            case 'health':
+                $this->postHealth();
+                return;
+            case 'connect':
+                $this->postConnect($isHttps);
+                return;
+            case 'switch_connection':
+                $this->postSwitchConnection($isHttps);
+                return;
+            case 'disconnect_connection':
+                $this->postDisconnectConnection();
+                return;
+            case 'list_databases':
+                $this->postListDatabases();
+                return;
+            case 'list_objects':
+                $this->postListObjects();
+                return;
+            case 'runtime_info':
+                $this->postRuntimeInfo();
+                return;
+            case 'sqlite_browse':
+                $this->postSqliteBrowse();
+                return;
+            case 'browse_rows':
+                $this->postBrowseRows();
+                return;
+            case 'inline_update':
+                $this->postInlineUpdate();
+                return;
+            case 'insert_row':
+                $this->postInsertRow();
+                return;
+            case 'update_row':
+                $this->postUpdateRow();
+                return;
+            case 'delete_rows':
+                $this->postDeleteRows();
+                return;
+            case 'bulk_update_rows':
+                $this->postBulkUpdateRows();
+                return;
+            case 'fk_lookup':
+                $this->postFkLookup();
+                return;
+            case 'blob_download':
+                $this->postBlobDownload();
+                return;
+            case 'blob_hex':
+                $this->postBlobHex();
+                return;
+            case 'create_database':
+                $this->postCreateDatabase();
+                return;
+            case 'drop_database':
+                $this->postDropDatabase();
+                return;
+            case 'db_search':
+                $this->postDbSearch();
+                return;
+            case 'table_overview':
+                $this->postTableOverview();
+                return;
+            case 'table_op':
+                $this->postTableOp();
+                return;
+            case 'get_ddl':
+                $this->postGetDdl();
+                return;
+            case 'create_table':
+                $this->postCreateTable();
+                return;
+            case 'alter_table':
+                $this->postAlterTable();
+                return;
+            case 'manage_index':
+                $this->postManageIndex();
+                return;
+            case 'manage_fk':
+                $this->postManageFk();
+                return;
+            case 'run_sql':
+                $this->postRunSql();
+                return;
+            case 'explain_sql':
+                $this->postExplainSql();
+                return;
+            case 'import_init':
+                $this->postImportInit();
+                return;
+            case 'import_upload_chunk':
+                $this->postImportUploadChunk();
+                return;
+            case 'import_execute_step':
+                $this->postImportExecuteStep();
+                return;
+            case 'import_abort':
+                $this->postImportAbort();
+                return;
+            case 'export_stream':
+                $this->postExportStream();
+                return;
+            case 'manage_object':
+                $this->postManageObject();
+                return;
+            case 'manage_privileges':
+                $this->postManagePrivileges();
+                return;
+            case 'monitor_snapshot':
+                $this->postMonitorSnapshot();
+                return;
+            case 'monitor_kill':
+                $this->postMonitorKill();
+                return;
+            case 'monitor_set_var':
+                $this->postMonitorSetVar();
+                return;
+            case 'schema_graph':
+                $this->postSchemaGraph();
+                return;
+            default:
+                $this->jsonResponse(400, ['ok' => false, 'error' => 'Unknown action.']);
+                return;
+        }
+    }
+
+    private function postSetup(bool $isHttps): void
+    {
+        $password = (string) ($_POST['password'] ?? '');
+        $confirm = (string) ($_POST['confirm'] ?? '');
+        $remember = $this->postString('remember_me', '0') === '1';
+        try {
+            $this->auth->setup($password, $confirm);
+            $this->auth->markAuthenticated($remember, $isHttps);
+            $this->vault->ensureKeyCookie($isHttps, $remember);
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'state' => 'workspace',
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postLogin(bool $isHttps): void
+    {
+        if ($this->auth->needsSetup()) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => 'Initial setup required.']);
+            return;
+        }
+        $password = (string) ($_POST['password'] ?? '');
+        $result = $this->auth->verifyLogin($password);
+        if (!$result['ok']) {
+            $status = $result['retry_after'] > 0 ? 429 : 401;
+            $this->jsonResponse($status, $result);
+            return;
+        }
+
+        $remember = $this->postString('remember_me', '0') === '1';
+        $this->auth->markAuthenticated($remember, $isHttps);
+        $this->vault->ensureKeyCookie($isHttps, $remember);
+        $this->jsonResponse(200, [
+            'ok' => true,
+            'state' => 'workspace',
+            'csrf_token' => $this->auth->getCsrfToken(),
+        ]);
+    }
+
+    private function postChangePassword(): void
+    {
+        if (!$this->auth->isAuthenticated()) {
+            $this->jsonResponse(401, ['ok' => false, 'error' => 'Authentication required.']);
+            return;
+        }
+        $current = (string) ($_POST['current_password'] ?? '');
+        $new = (string) ($_POST['new_password'] ?? '');
+        $confirm = (string) ($_POST['confirm'] ?? '');
+        try {
+            $this->auth->changePassword($current, $new, $confirm);
+            $this->jsonResponse(200, ['ok' => true]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postConnect(bool $isHttps): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Session is locked to a single database.']);
+            return;
+        }
+        try {
+            [$connectionId, $profile, $password] = $this->buildConnectionFromPost();
+            $driverProfile = $profile;
+            $driverProfile['password'] = $password;
+            $driver = $this->connectDriver($driverProfile);
+            try {
+                $version = $this->safeServerVersion($driver);
+                $databases = $this->safeListDatabases($driver);
+            } finally {
+                $driver->close();
+            }
+            $this->vault->storeConnection($connectionId, $profile, $password, $isHttps);
+            $_SESSION['dd_active_connection'] = $connectionId;
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'connection_id' => $connectionId,
+                'active_connection' => $connectionId,
+                'profile' => $profile,
+                'engine' => $profile['engine'],
+                'server_version' => $version,
+                'databases' => $databases,
+                'connections' => $this->connectionListPayload(),
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+        } catch (Throwable $e) {
+            $status = $e instanceof InvalidArgumentException ? 400 : 400;
+            $this->jsonResponse($status, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postSwitchConnection(bool $isHttps): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $connectionId = $this->sanitizeConnectionId($this->postString('connection_id', $this->postString('id', '')));
+        $connections = $this->vault->listConnections();
+        if ($connectionId === '' || !isset($connections[$connectionId])) {
+            $this->jsonResponse(404, ['ok' => false, 'error' => 'Connection profile not found.']);
+            return;
+        }
+        try {
+            $profile = $connections[$connectionId];
+            $databaseChange = $this->postString('database', $this->postString('db', ''));
+            $lockedDb = $this->getLockedDb();
+            if ($lockedDb !== '' && $databaseChange !== '' && $databaseChange !== $lockedDb) {
+                $this->jsonResponse(403, ['ok' => false, 'error' => 'Access denied outside locked database.']);
+                return;
+            }
+            if ($databaseChange !== '') {
+                $profile['database'] = $databaseChange;
+            }
+            $schemaChange = $this->postString('schema', '');
+            if ($schemaChange !== '') {
+                $profile['schema'] = $schemaChange;
+            }
+            $engine = SqlDialect::normalizeEngine((string) ($profile['engine'] ?? ''));
+            if ($engine === SqlDialect::ENGINE_SQLITE && !$this->config->isSqliteEnabled()) {
+                throw new RuntimeException('SQLite support is disabled.');
+            }
+            $password = $this->vault->getConnectionPassword($connectionId);
+            $driverProfile = $profile;
+            $driverProfile['password'] = $password;
+            $driver = $this->connectDriver($driverProfile);
+            try {
+                $version = $this->safeServerVersion($driver);
+            } finally {
+                $driver->close();
+            }
+            if ($databaseChange !== '' || $schemaChange !== '') {
+                $this->vault->storeConnection($connectionId, $profile, $password, $isHttps);
+            }
+            $_SESSION['dd_active_connection'] = $connectionId;
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'connection_id' => $connectionId,
+                'active_connection' => $connectionId,
+                'profile' => $profile,
+                'engine' => $engine,
+                'server_version' => $version,
+                'connections' => $this->connectionListPayload(),
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postDisconnectConnection(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Session is locked to a single database.']);
+            return;
+        }
+        $connectionId = $this->sanitizeConnectionId($this->postString('connection_id', $this->postString('id', '')));
+        if ($connectionId === '') {
+            $connectionId = (string) ($_SESSION['dd_active_connection'] ?? '');
+        }
+        if ($connectionId !== '') {
+            $this->vault->removeConnection($connectionId);
+        }
+        $active = (string) ($_SESSION['dd_active_connection'] ?? '');
+        if ($active === $connectionId || $connectionId === '') {
+            unset($_SESSION['dd_active_connection']);
+            $remaining = $this->vault->listConnections();
+            foreach ($remaining as $remainingId => $remainingProfile) {
+                $_SESSION['dd_active_connection'] = (string) $remainingId;
+                $active = (string) $remainingId;
+                break;
+            }
+            if ($remaining === []) {
+                $active = '';
+            }
+        }
+        $this->jsonResponse(200, [
+            'ok' => true,
+            'disconnected' => $connectionId,
+            'active_connection' => $active !== '' ? $active : null,
+            'connections' => $this->connectionListPayload(),
+            'csrf_token' => $this->auth->getCsrfToken(),
+        ]);
+    }
+
+    private function postListDatabases(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $lockedDb = $this->getLockedDb();
+            $databases = $lockedDb !== '' ? [['name' => $lockedDb]] : $this->safeListDatabases($driver);
+            $schemas = [];
+            try {
+                $schemas = $driver->listSchemas();
+            } catch (Throwable $e) {
+                $schemas = [];
+            }
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'engine' => (string) ($profile['engine'] ?? ''),
+                'database' => (string) ($profile['database'] ?? ''),
+                'databases' => $databases,
+                'schemas' => $schemas,
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+        } catch (Throwable $e) {
+            $status = $e instanceof RuntimeException && $e->getMessage() === 'No active connection selected.' ? 400 : 400;
+            $this->jsonResponse($status, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postListObjects(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $engine = SqlDialect::normalizeEngine((string) ($profile['engine'] ?? ''));
+            $database = $this->resolveTargetDatabase($profile);
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            if ($engine === SqlDialect::ENGINE_SQLITE) {
+                $schemaArg = $schema !== '' ? $schema : null;
+            }
+            $allTables = $driver->listTables($database, $schemaArg);
+            $tables = [];
+            $views = [];
+            foreach ($allTables as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $normalized = $this->normalizeObjectRow($row);
+                $rowType = strtoupper((string) ($row['type'] ?? ''));
+                if ($rowType === 'VIEW') {
+                    $views[] = $normalized;
+                } else {
+                    $tables[] = $normalized;
+                }
+            }
+            $routines = [];
+            $triggers = [];
+            $events = [];
+            if ($driver instanceof MySqlDriver) {
+                try {
+                    $views = $this->normalizeObjectRows($driver->listViews($database, $schemaArg));
+                } catch (Throwable $e) {
+                    // Preserve any views already collected from listTables()
+                }
+                $routines = [];
+                try {
+                    $routines = $this->normalizeObjectRows($driver->listRoutines($database, $schemaArg));
+                } catch (Throwable $e) {
+                    $routines = [];
+                }
+                $triggers = [];
+                try {
+                    $triggers = $this->normalizeObjectRows($driver->listTriggers($database, $schemaArg));
+                } catch (Throwable $e) {
+                    $triggers = [];
+                }
+                $events = [];
+                try {
+                    $events = $this->normalizeObjectRows($driver->listEvents($database, $schemaArg));
+                } catch (Throwable $e) {
+                    $events = [];
+                }
+            } elseif ($engine === SqlDialect::ENGINE_SQLITE) {
+                $triggers = $this->safeRawRows($driver, "SELECT name AS name, tbl_name AS table_name FROM sqlite_master WHERE type = 'trigger' ORDER BY name");
+            } elseif ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+                $effectiveSchema = $schema !== '' ? $schema : 'public';
+                $quotedSchema = $driver->quoteValue($effectiveSchema);
+                $triggers = $this->safeRawRows(
+                    $driver,
+                    'SELECT trigger_name AS name, event_manipulation AS event, action_timing AS timing, '
+                    . 'event_object_table AS table_name FROM information_schema.triggers '
+                    . 'WHERE trigger_schema = ' . $quotedSchema . ' ORDER BY trigger_name'
+                );
+                $routines = $this->safeRawRows(
+                    $driver,
+                    'SELECT routine_name AS name, routine_type AS type, data_type AS return_type '
+                    . 'FROM information_schema.routines WHERE routine_schema = ' . $quotedSchema . ' ORDER BY routine_name'
+                );
+            }
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'engine' => $engine,
+                'database' => $database,
+                'schema' => $schema !== '' ? $schema : null,
+                'tables' => $tables,
+                'views' => $views,
+                'routines' => $routines,
+                'triggers' => $triggers,
+                'events' => $events,
+                'counts' => [
+                    'tables' => count($tables),
+                    'views' => count($views),
+                    'routines' => count($routines),
+                    'triggers' => count($triggers),
+                    'events' => count($events),
+                ],
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postRuntimeInfo(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $limits = $this->config->getRuntimeLimits();
+        $dbServer = null;
+        $activeId = (string) ($_SESSION['dd_active_connection'] ?? '');
+        if ($activeId !== '') {
+            $driver = null;
+            try {
+                [$driver, $profile] = $this->driverForRequest();
+                $engine = (string) ($profile['engine'] ?? '');
+                $version = '';
+                $user = (string) ($profile['username'] ?? '');
+                $charset = '';
+                $collation = '';
+                $dbName = (string) ($profile['database'] ?? '');
+                $locked = $this->getLockedDb();
+                if ($locked !== '') {
+                    $dbName = $locked;
+                }
+                if ($engine === SqlDialect::ENGINE_SQLITE) {
+                    $res = $driver->executeRawQuery('SELECT sqlite_version() AS v');
+                    $rows = $res['rows'] ?? [];
+                    $version = (string) ($rows[0]['v'] ?? '');
+                } elseif ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+                    $res = $driver->executeRawQuery('SELECT version() AS v, current_database() AS d, current_user AS u');
+                    $rows = $res['rows'] ?? [];
+                    $version = (string) ($rows[0]['v'] ?? '');
+                    if ($dbName === '') {
+                        $dbName = (string) ($rows[0]['d'] ?? '');
+                    }
+                    $user = (string) ($rows[0]['u'] ?? $user);
+                } else {
+                    $res = $driver->executeRawQuery('SELECT VERSION() AS v, DATABASE() AS d, CURRENT_USER() AS u, @@character_set_server AS cs, @@collation_server AS col');
+                    $rows = $res['rows'] ?? [];
+                    $version = (string) ($rows[0]['v'] ?? '');
+                    if ($dbName === '') {
+                        $dbName = (string) ($rows[0]['d'] ?? '');
+                    }
+                    $user = (string) ($rows[0]['u'] ?? $user);
+                    $charset = (string) ($rows[0]['cs'] ?? '');
+                    $collation = (string) ($rows[0]['col'] ?? '');
+                }
+                $dbServer = [
+                    'engine' => $engine,
+                    'version' => $version,
+                    'database' => $dbName,
+                    'user' => $user,
+                    'charset' => $charset,
+                    'collation' => $collation,
+                ];
+            } catch (Throwable $e) {
+                $dbServer = null;
+            } finally {
+                if ($driver !== null) {
+                    $driver->close();
+                }
+            }
+        }
+        $this->jsonResponse(200, [
+            'ok' => true,
+            'php_version' => PHP_VERSION,
+            'sapi' => PHP_SAPI,
+            'os' => self::resolveRuntimeOs(),
+            'server_software' => (string) ($_SERVER['SERVER_SOFTWARE'] ?? ''),
+            'app_auth_enabled' => $this->config->isAppAuthEnabled(),
+            'sqlite_enabled' => $this->config->isSqliteEnabled(),
+            'open_basedir_allowed' => $this->config->isAllowedByOpenBasedir(__DIR__),
+            'db_server' => $dbServer,
+            'limits' => $limits,
+            'csrf_token' => $this->auth->getCsrfToken(),
+        ]);
+    }
+
+    public static function formatOsName(string $sys, string $rel): string
+    {
+        $s = trim($sys);
+        $r = trim($rel);
+        if ($s === '') {
+            return PHP_OS;
+        }
+        if ($r !== '' && strcasecmp($r, $s) !== 0) {
+            return $s . ' ' . $r;
+        }
+        return $s;
+    }
+
+    private static function resolveRuntimeOs(): string
+    {
+        $disabled = array_map('trim', explode(',', strtolower((string) ini_get('disable_functions'))));
+        if (!function_exists('php_uname') || in_array('php_uname', $disabled, true)) {
+            return PHP_OS;
+        }
+        return self::formatOsName((string) php_uname('s'), (string) php_uname('r'));
+    }
+
+    private function postSqliteBrowse(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if (!$this->config->isSqliteEnabled()) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => 'SQLite support is disabled.']);
+            return;
+        }
+        try {
+            $guard = new PathGuard($this->config->getSqliteRootDir());
+            $root = $guard->getRootDir();
+            $relative = $this->postString('path', $this->postString('dir', ''));
+            $relative = trim(str_replace('\\', '/', $relative), '/');
+            if ($relative === '.') {
+                $relative = '';
+            }
+            $target = $relative === '' ? $root : $guard->resolveExisting($root . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative));
+            if (!is_dir($target)) {
+                throw new InvalidArgumentException('SQLite browse target is not a directory.');
+            }
+            $entries = [];
+            $names = scandir($target);
+            if ($names === false) {
+                throw new RuntimeException('Unable to list SQLite directory.');
+            }
+            sort($names, SORT_STRING);
+            foreach ($names as $name) {
+                if ($name === '.' || $name === '..') {
+                    continue;
+                }
+                if ($name === '.datadock-auth.php' || $name === basename(__FILE__)) {
+                    continue;
+                }
+                $fullPath = $target . DIRECTORY_SEPARATOR . $name;
+                $entryRelative = $relative === '' ? $name : $relative . '/' . $name;
+                if (is_link($fullPath)) {
+                    continue;
+                }
+                if (is_dir($fullPath)) {
+                    $entries[] = [
+                        'name' => $name,
+                        'path' => $entryRelative,
+                        'type' => 'dir',
+                        'sqlite_candidate' => false,
+                    ];
+                } elseif (is_file($fullPath)) {
+                    $lowerName = strtolower($name);
+                    $isCandidate = substr($lowerName, -7) === '.sqlite'
+                        || substr($lowerName, -3) === '.db'
+                        || substr($lowerName, -8) === '.sqlite3';
+                    if (!$isCandidate) {
+                        continue;
+                    }
+                    $size = filesize($fullPath);
+                    $entries[] = [
+                        'name' => $name,
+                        'path' => $entryRelative,
+                        'type' => 'file',
+                        'size' => $size === false ? 0 : (int) $size,
+                        'sqlite_candidate' => true,
+                    ];
+                }
+            }
+            $parent = '';
+            if ($relative !== '' && strpos($relative, '/') !== false) {
+                $parent = substr($relative, 0, strrpos($relative, '/'));
+            }
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'current' => $relative,
+                'parent' => $parent,
+                'has_parent' => $relative !== '',
+                'entries' => $entries,
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+
+}
