@@ -6843,5 +6843,758 @@ final class DataDockController
         }
     }
 
+    private function postBrowseRows(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $engine = $ctx['engine'];
+            $columns = $ctx['columns'];
+            $colMap = $ctx['col_map'];
+
+            $page = max(1, (int) $this->postString('page', '1'));
+            $limitRaw = (int) $this->postString('limit', '50');
+            $allowedLimits = [25, 50, 100, 250, 500];
+            $limit = in_array($limitRaw, $allowedLimits, true) ? $limitRaw : 50;
+            $offset = ($page - 1) * $limit;
+
+            $filtersJson = $this->postString('filters', '[]');
+            $rawFilters = json_decode($filtersJson, true);
+            if (!is_array($rawFilters)) {
+                throw new InvalidArgumentException('Invalid filters payload.');
+            }
+            $filters = $this->validateAndBuildFilters($rawFilters, $colMap);
+
+            $orderJson = $this->postString('order_by', '[]');
+            $rawOrder = json_decode($orderJson, true);
+            if (!is_array($rawOrder)) {
+                throw new InvalidArgumentException('Invalid order_by payload.');
+            }
+            $orderBy = $this->validateOrderBy($rawOrder, $colMap);
+
+            $start = microtime(true);
+            $result = $driver->selectRows($database, $table, [
+                'filters' => $filters,
+                'order_by' => $orderBy,
+                'limit' => $limit,
+                'offset' => $offset,
+            ], $schemaArg);
+            $durationMs = (int) round((microtime(true) - $start) * 1000);
+
+            $indexes = $driver->getTableIndexes($database, $table, $schemaArg);
+            $foreignKeys = $driver->getTableForeignKeys($database, $table, $schemaArg);
+            $keyColumns = $this->extractKeyColumns($columns, $indexes);
+
+            $rows = [];
+            foreach ($result['rows'] as $row) {
+                if (is_array($row)) {
+                    $rows[] = $this->encodeRowForJson($row, $colMap);
+                }
+            }
+
+            $sqlPreview = $this->buildSqlPreview($engine, $table, $filters, $orderBy, $limit, $offset);
+
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'database' => $database,
+                'schema' => $schemaArg ?? '',
+                'table' => $table,
+                'engine' => $engine,
+                'columns' => $columns,
+                'indexes' => $indexes,
+                'foreign_keys' => $foreignKeys,
+                'key_columns' => $keyColumns,
+                'rows' => $rows,
+                'total' => (int) ($result['total'] ?? count($rows)),
+                'page' => $page,
+                'limit' => $limit,
+                'sql_preview' => $sqlPreview,
+                'duration_ms' => $durationMs,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postInlineUpdate(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $colMap = $ctx['col_map'];
+
+            $column = $this->postString('column', '');
+            if ($column === '' || !isset($colMap[$column])) {
+                throw new InvalidArgumentException('Invalid target column.');
+            }
+
+            $keyJson = $this->postString('key', '{}');
+            $key = json_decode($keyJson, true);
+            if (!is_array($key) || $key === []) {
+                throw new InvalidArgumentException('Primary or unique key is required for inline update.');
+            }
+            $where = $this->validateKeyMap($key, $colMap);
+
+            $isNullRaw = $this->postString('is_null', '0');
+            $isNull = $isNullRaw === '1' || $isNullRaw === 'true';
+            $value = $isNull ? null : (isset($_POST['value']) ? (string) $_POST['value'] : '');
+
+            $affected = $driver->updateRow($database, $table, [$column => $value], $where, $schemaArg);
+
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'affected' => $affected,
+                'column' => $column,
+                'value' => $value,
+                'is_null' => $isNull,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postInsertRow(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $colMap = $ctx['col_map'];
+
+            $rowData = $this->buildRowPayloadFromRequest($colMap);
+            $insertId = $driver->insertRow($database, $table, $rowData, $schemaArg);
+
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'insert_id' => $insertId,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postUpdateRow(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $colMap = $ctx['col_map'];
+
+            $keyJson = $this->postString('key', '{}');
+            $key = json_decode($keyJson, true);
+            if (!is_array($key) || $key === []) {
+                throw new InvalidArgumentException('Primary or unique key is required to update a row.');
+            }
+            $where = $this->validateKeyMap($key, $colMap);
+            $rowData = $this->buildRowPayloadFromRequest($colMap);
+            if ($rowData === []) {
+                throw new InvalidArgumentException('No columns provided to update.');
+            }
+
+            $affected = $driver->updateRow($database, $table, $rowData, $where, $schemaArg);
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'affected' => $affected,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postDeleteRows(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $colMap = $ctx['col_map'];
+
+            $keysJson = $this->postString('keys', '[]');
+            $keys = json_decode($keysJson, true);
+            if (!is_array($keys) || $keys === []) {
+                throw new InvalidArgumentException('At least one row key is required to delete.');
+            }
+
+            $totalAffected = 0;
+            foreach ($keys as $key) {
+                if (!is_array($key) || $key === []) {
+                    throw new InvalidArgumentException('Each row key must be non-empty.');
+                }
+                $where = $this->validateKeyMap($key, $colMap);
+                $totalAffected += $driver->deleteRows($database, $table, $where, $schemaArg);
+            }
+
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'affected' => $totalAffected,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postBulkUpdateRows(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $colMap = $ctx['col_map'];
+
+            $column = $this->postString('column', '');
+            if ($column === '' || !isset($colMap[$column])) {
+                throw new InvalidArgumentException('Invalid target column.');
+            }
+
+            $keysJson = $this->postString('keys', '[]');
+            $keys = json_decode($keysJson, true);
+            if (!is_array($keys) || $keys === []) {
+                throw new InvalidArgumentException('At least one row key is required.');
+            }
+
+            $isNullRaw = $this->postString('is_null', '0');
+            $isNull = $isNullRaw === '1' || $isNullRaw === 'true';
+            $value = $isNull ? null : (isset($_POST['value']) ? (string) $_POST['value'] : '');
+
+            $totalAffected = 0;
+            foreach ($keys as $key) {
+                if (!is_array($key) || $key === []) {
+                    throw new InvalidArgumentException('Each row key must be non-empty.');
+                }
+                $where = $this->validateKeyMap($key, $colMap);
+                $totalAffected += $driver->updateRow($database, $table, [$column => $value], $where, $schemaArg);
+            }
+
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'affected' => $totalAffected,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postFkLookup(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $colMap = $ctx['col_map'];
+
+            $column = $this->postString('column', '');
+            if ($column === '' || !isset($colMap[$column])) {
+                throw new InvalidArgumentException('Invalid referenced column.');
+            }
+
+            $q = $this->postString('q', '');
+            $filters = [];
+            if ($q !== '') {
+                $filters[] = ['column' => $column, 'operator' => 'LIKE', 'value' => '%' . $q . '%'];
+            }
+
+            $result = $driver->selectRows($database, $table, [
+                'columns' => [$column],
+                'filters' => $filters,
+                'limit' => 50,
+                'offset' => 0,
+            ], $schemaArg);
+
+            $options = [];
+            $seen = [];
+            foreach ($result['rows'] as $row) {
+                if (!is_array($row) || !array_key_exists($column, $row)) {
+                    continue;
+                }
+                $val = $row[$column];
+                if ($val === null) {
+                    continue;
+                }
+                $strVal = (string) $val;
+                if (!isset($seen[$strVal])) {
+                    $seen[$strVal] = true;
+                    $options[] = $strVal;
+                }
+            }
+
+            $this->jsonResponse(200, ['ok' => true, 'options' => $options]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postBlobDownload(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $raw = $this->fetchSingleCellBytes($driver);
+            $table = preg_replace('/[^A-Za-z0-9_.-]/', '_', $this->postString('table', 'blob'));
+            $column = preg_replace('/[^A-Za-z0-9_.-]/', '_', $this->postString('column', 'data'));
+            $filename = $table . '_' . $column . '.bin';
+
+            http_response_code(200);
+            header('Content-Type: application/octet-stream');
+            header('Content-Disposition: attachment; filename="' . $filename . '"');
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Length: ' . (string) strlen($raw));
+            echo $raw;
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postBlobHex(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $raw = $this->fetchSingleCellBytes($driver);
+            $len = strlen($raw);
+            $slice = substr($raw, 0, 512);
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'size' => $len,
+                'hex' => strtoupper(bin2hex($slice)),
+                'truncated' => $len > 512,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    /**
+     * @param ?DatabaseDriverInterface $driver
+     */
+    private function fetchSingleCellBytes(?DatabaseDriverInterface &$driver): string
+    {
+        $ctx = $this->resolveTableContext();
+        $driver = $ctx['driver'];
+        $database = $ctx['database'];
+        $schemaArg = $ctx['schema'];
+        $table = $ctx['table'];
+        $colMap = $ctx['col_map'];
+
+        $column = $this->postString('column', '');
+        if ($column === '' || !isset($colMap[$column])) {
+            throw new InvalidArgumentException('Invalid BLOB column.');
+        }
+
+        $keyJson = $this->postString('key', '{}');
+        $key = json_decode($keyJson, true);
+        if (!is_array($key) || $key === []) {
+            throw new InvalidArgumentException('Primary or unique key is required.');
+        }
+        $where = $this->validateKeyMap($key, $colMap);
+        $filters = [];
+        foreach ($where as $kCol => $kVal) {
+            if ($kVal === null) {
+                $filters[] = ['column' => $kCol, 'operator' => 'IS NULL', 'value' => null];
+            } else {
+                $filters[] = ['column' => $kCol, 'operator' => '=', 'value' => $kVal];
+            }
+        }
+
+        $result = $driver->selectRows($database, $table, [
+            'columns' => [$column],
+            'filters' => $filters,
+            'limit' => 1,
+            'offset' => 0,
+        ], $schemaArg);
+
+        if (empty($result['rows']) || !is_array($result['rows'][0]) || !array_key_exists($column, $result['rows'][0])) {
+            throw new InvalidArgumentException('Row not found.');
+        }
+        $val = $result['rows'][0][$column];
+        return $val === null ? '' : (string) $val;
+    }
+
+    /**
+     * @return array{driver: DatabaseDriverInterface, profile: array, engine: string, database: string, schema: ?string, table: string, columns: array, col_map: array}
+     */
+    private function resolveTableContext(): array
+    {
+        [$driver, $profile] = $this->driverForRequest();
+        $engine = SqlDialect::normalizeEngine((string) ($profile['engine'] ?? ''));
+        $database = $this->resolveTargetDatabase($profile);
+        $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+        $schemaArg = $schema !== '' ? $schema : null;
+        $table = $this->postString('table', '');
+        if ($table === '') {
+            throw new InvalidArgumentException('Table name is required.');
+        }
+        $columns = $driver->getTableColumns($database, $table, $schemaArg);
+        if ($columns === []) {
+            throw new InvalidArgumentException('Table not found or has no columns.');
+        }
+        $colMap = [];
+        foreach ($columns as $col) {
+            if (is_array($col) && isset($col['name'])) {
+                $colMap[(string) $col['name']] = $col;
+            }
+        }
+        return [
+            'driver' => $driver,
+            'profile' => $profile,
+            'engine' => $engine,
+            'database' => $database,
+            'schema' => $schemaArg,
+            'table' => $table,
+            'columns' => $columns,
+            'col_map' => $colMap,
+        ];
+    }
+
+    /**
+     * @param array $rawFilters
+     * @param array $colMap
+     * @return array
+     */
+    private function validateAndBuildFilters(array $rawFilters, array $colMap): array
+    {
+        $filters = [];
+        foreach ($rawFilters as $item) {
+            if (!is_array($item)) {
+                throw new InvalidArgumentException('Invalid filter item.');
+            }
+            $col = (string) ($item['column'] ?? '');
+            if ($col === '' || !isset($colMap[$col])) {
+                throw new InvalidArgumentException('Invalid filter column: ' . $col);
+            }
+            $op = strtoupper(trim((string) ($item['operator'] ?? '=')));
+            $val = $item['value'] ?? '';
+            $val2 = $item['value2'] ?? '';
+
+            switch ($op) {
+                case '=':
+                case '!=':
+                case '<':
+                case '<=':
+                case '>':
+                case '>=':
+                case 'LIKE':
+                case 'NOT LIKE':
+                case 'REGEXP':
+                    $filters[] = ['column' => $col, 'operator' => $op, 'value' => (string) $val];
+                    break;
+                case 'LIKE %...%':
+                    $filters[] = ['column' => $col, 'operator' => 'LIKE', 'value' => '%' . (string) $val . '%'];
+                    break;
+                case 'IN':
+                case 'NOT IN':
+                    $list = is_array($val) ? $val : array_map('trim', explode(',', (string) $val));
+                    $filters[] = ['column' => $col, 'operator' => $op, 'value' => $list];
+                    break;
+                case 'IS NULL':
+                case 'IS NOT NULL':
+                    $filters[] = ['column' => $col, 'operator' => $op, 'value' => null];
+                    break;
+                case 'BETWEEN':
+                    $filters[] = ['column' => $col, 'operator' => '>=', 'value' => (string) $val];
+                    $filters[] = ['column' => $col, 'operator' => '<=', 'value' => (string) $val2];
+                    break;
+                default:
+                    throw new InvalidArgumentException('Unsupported filter operator: ' . $op);
+            }
+        }
+        return $filters;
+    }
+
+    /**
+     * @param array $rawOrder
+     * @param array $colMap
+     * @return array
+     */
+    private function validateOrderBy(array $rawOrder, array $colMap): array
+    {
+        $orderBy = [];
+        foreach ($rawOrder as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $col = (string) ($item['column'] ?? '');
+            if ($col === '' || !isset($colMap[$col])) {
+                throw new InvalidArgumentException('Invalid sort column: ' . $col);
+            }
+            $dir = strtoupper(trim((string) ($item['direction'] ?? $item['dir'] ?? 'ASC'))) === 'DESC' ? 'DESC' : 'ASC';
+            $orderBy[] = ['column' => $col, 'direction' => $dir];
+        }
+        return $orderBy;
+    }
+
+    /**
+     * @param array $key
+     * @param array $colMap
+     * @return array
+     */
+    private function validateKeyMap(array $key, array $colMap): array
+    {
+        $where = [];
+        foreach ($key as $col => $val) {
+            $colName = (string) $col;
+            if (!isset($colMap[$colName])) {
+                throw new InvalidArgumentException('Invalid key column: ' . $colName);
+            }
+            $where[$colName] = $val;
+        }
+        if ($where === []) {
+            throw new InvalidArgumentException('Key map cannot be empty.');
+        }
+        return $where;
+    }
+
+    /**
+     * @param array $columns
+     * @param array $indexes
+     * @return string[]
+     */
+    private function extractKeyColumns(array $columns, array $indexes): array
+    {
+        $pkCols = [];
+        foreach ($columns as $col) {
+            if (is_array($col) && (!empty($col['primary_key']) || !empty($col['primary']))) {
+                $pkCols[] = (string) $col['name'];
+            }
+        }
+        if ($pkCols !== []) {
+            return $pkCols;
+        }
+        foreach ($indexes as $idx) {
+            if (is_array($idx) && !empty($idx['unique']) && !empty($idx['columns']) && is_array($idx['columns'])) {
+                return array_map('strval', $idx['columns']);
+            }
+        }
+        return [];
+    }
+
+    /**
+     * @param array $colMap
+     * @return array
+     */
+    private function buildRowPayloadFromRequest(array $colMap): array
+    {
+        $dataJson = $this->postString('data', '{}');
+        $data = json_decode($dataJson, true);
+        if (!is_array($data)) {
+            throw new InvalidArgumentException('Invalid row data payload.');
+        }
+
+        $nullsJson = $this->postString('nulls', '[]');
+        $nullsRaw = json_decode($nullsJson, true);
+        $nullSet = [];
+        if (is_array($nullsRaw)) {
+            foreach ($nullsRaw as $k => $v) {
+                if (is_int($k)) {
+                    $nullSet[(string) $v] = true;
+                } elseif ($v) {
+                    $nullSet[(string) $k] = true;
+                }
+            }
+        }
+
+        $funcsJson = $this->postString('functions', '{}');
+        $funcs = json_decode($funcsJson, true);
+        if (!is_array($funcs)) {
+            $funcs = [];
+        }
+        $allowedFuncs = ['NOW', 'UUID', 'MD5', 'SHA1', 'SHA2', 'UNHEX', 'CURRENT_TIMESTAMP'];
+
+        $rowData = [];
+        foreach ($colMap as $colName => $colMeta) {
+            $fileKey = 'blob_' . $colName;
+            if (isset($_FILES[$fileKey]) && is_array($_FILES[$fileKey]) && (int) ($_FILES[$fileKey]['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                $tmpPath = (string) ($_FILES[$fileKey]['tmp_name'] ?? '');
+                if ($tmpPath !== '' && is_uploaded_file($tmpPath)) {
+                    $bytes = file_get_contents($tmpPath);
+                    if ($bytes !== false) {
+                        $rowData[$colName] = ['__blob' => $bytes];
+                        continue;
+                    }
+                }
+            }
+
+            if (isset($nullSet[$colName])) {
+                $rowData[$colName] = null;
+                continue;
+            }
+
+            if (isset($funcs[$colName]) && is_array($funcs[$colName])) {
+                $fnName = strtoupper(trim((string) ($funcs[$colName]['name'] ?? '')));
+                if ($fnName !== '') {
+                    if (!in_array($fnName, $allowedFuncs, true)) {
+                        throw new InvalidArgumentException('Disallowed SQL function: ' . $fnName);
+                    }
+                    $rowData[$colName] = [
+                        '__function' => $fnName,
+                        'value' => isset($funcs[$colName]['value']) ? (string) $funcs[$colName]['value'] : '',
+                    ];
+                    continue;
+                }
+            }
+
+            if (array_key_exists($colName, $data)) {
+                $rowData[$colName] = $data[$colName];
+            }
+        }
+        return $rowData;
+    }
+
+    /**
+     * @param array $row
+     * @param array $colMap
+     * @return array
+     */
+    private function encodeRowForJson(array $row, array $colMap): array
+    {
+        $out = [];
+        foreach ($row as $col => $val) {
+            $colName = (string) $col;
+            if ($val === null) {
+                $out[$colName] = null;
+                continue;
+            }
+            $str = (string) $val;
+            $type = strtoupper((string) ($colMap[$colName]['type'] ?? ''));
+            $isBlobType = strpos($type, 'BLOB') !== false
+                || strpos($type, 'BYTEA') !== false
+                || strpos($type, 'BINARY') !== false;
+            $hasNullByte = strpos($str, "\0") !== false;
+            if ($isBlobType || $hasNullByte) {
+                $out[$colName] = [
+                    '__blob' => true,
+                    'size' => strlen($str),
+                ];
+                continue;
+            }
+            $out[$colName] = $str;
+        }
+        return $out;
+    }
+
+    /**
+     * @param string $engine
+     * @param string $table
+     * @param array $filters
+     * @param array $orderBy
+     * @param int $limit
+     * @param int $offset
+     * @return string
+     */
+    private function buildSqlPreview(string $engine, string $table, array $filters, array $orderBy, int $limit, int $offset): string
+    {
+        $sql = 'SELECT * FROM ' . SqlDialect::quoteIdentifier($table, $engine);
+        if ($filters !== []) {
+            $parts = [];
+            foreach ($filters as $f) {
+                $col = SqlDialect::quoteIdentifier((string) $f['column'], $engine);
+                $op = (string) $f['operator'];
+                if ($op === 'IS NULL' || $op === 'IS NOT NULL') {
+                    $parts[] = $col . ' ' . $op;
+                } elseif ($op === 'IN' || $op === 'NOT IN') {
+                    $count = is_array($f['value']) ? count($f['value']) : 1;
+                    $placeholders = implode(', ', array_fill(0, max(1, $count), '?'));
+                    $parts[] = $col . ' ' . $op . ' (' . $placeholders . ')';
+                } else {
+                    $parts[] = $col . ' ' . $op . ' ?';
+                }
+            }
+            $sql .= ' WHERE ' . implode(' AND ', $parts);
+        }
+        if ($orderBy !== []) {
+            $orders = [];
+            foreach ($orderBy as $o) {
+                $orders[] = SqlDialect::quoteIdentifier((string) $o['column'], $engine) . ' ' . ($o['direction'] ?? $o['dir'] ?? 'ASC');
+            }
+            $sql .= ' ORDER BY ' . implode(', ', $orders);
+        }
+        $sql .= ' LIMIT ' . $limit . ' OFFSET ' . $offset;
+        return $sql;
+    }
+
 
 }
