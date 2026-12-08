@@ -7596,5 +7596,1348 @@ final class DataDockController
         return $sql;
     }
 
+    private function postCreateDatabase(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Cannot create databases in single-database locked mode.']);
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $name = $this->postString('name', '');
+            if ($name === '') {
+                throw new InvalidArgumentException('Database name is required.');
+            }
+            $options = [
+                'charset' => $this->postString('charset', ''),
+                'collation' => $this->postString('collation', ''),
+                'encoding' => $this->postString('encoding', ''),
+                'template' => $this->postString('template', ''),
+            ];
+            $driver->createDatabase($name, $options);
+            $this->jsonResponse(200, ['ok' => true, 'database' => $name]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postDropDatabase(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Cannot drop databases in single-database locked mode.']);
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $name = $this->postString('name', '');
+            $confirm = $this->postString('confirm_name', '');
+            if ($name === '' || $confirm !== $name) {
+                throw new InvalidArgumentException('Confirmation must match exact database name.');
+            }
+            $driver->dropDatabase($name);
+            $this->jsonResponse(200, ['ok' => true, 'dropped' => $name]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postDbSearch(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $driver->getEngine() !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            $pattern = $this->postString('pattern', '');
+            $mode = strtolower($this->postString('mode', 'text'));
+            if ($pattern === '') {
+                throw new InvalidArgumentException('Search pattern is required.');
+            }
+            $tablesJson = $this->postString('tables', '[]');
+            $selectedTables = json_decode($tablesJson, true);
+            if (!is_array($selectedTables)) {
+                $selectedTables = [];
+            }
+
+            $allObjects = $driver->listTables($database, $schemaArg);
+            $results = [];
+            foreach ($allObjects as $obj) {
+                if (!is_array($obj) || strtoupper((string) ($obj['type'] ?? '')) === 'VIEW') {
+                    continue;
+                }
+                $tName = (string) ($obj['name'] ?? '');
+                if ($tName === '' || ($selectedTables !== [] && !in_array($tName, $selectedTables, true))) {
+                    continue;
+                }
+                $cols = $driver->getTableColumns($database, $tName, $schemaArg);
+                $tableMatches = 0;
+                $matchedCols = [];
+                foreach ($cols as $col) {
+                    $cName = (string) ($col['name'] ?? '');
+                    if ($cName === '') {
+                        continue;
+                    }
+                    $colType = strtoupper((string) ($col['type'] ?? ''));
+                    if (
+                        strpos($colType, 'BLOB') !== false
+                        || strpos($colType, 'BINARY') !== false
+                        || strpos($colType, 'BYTEA') !== false
+                    ) {
+                        continue;
+                    }
+                    $op = 'LIKE';
+                    $val = '%' . $pattern . '%';
+                    if ($mode === 'exact' || $mode === 'numeric') {
+                        $op = '=';
+                        $val = $pattern;
+                    } elseif ($mode === 'regex') {
+                        $op = 'REGEXP';
+                        $val = $pattern;
+                    }
+                    try {
+                        $cnt = $driver->countRows($database, $tName, [['column' => $cName, 'operator' => $op, 'value' => $val]], $schemaArg);
+                        if ($cnt > 0) {
+                            $tableMatches += $cnt;
+                            $matchedCols[] = ['column' => $cName, 'count' => $cnt, 'operator' => $op, 'value' => $val];
+                        }
+                    } catch (Throwable $ignored) {
+                    }
+                }
+                if ($tableMatches > 0) {
+                    $results[] = ['table' => $tName, 'matches' => $tableMatches, 'columns' => $matchedCols];
+                }
+            }
+            $this->jsonResponse(200, ['ok' => true, 'results' => $results]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postTableOverview(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $driver->getEngine() !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            $rows = $driver->listTables($database, $schemaArg);
+            $this->jsonResponse(200, ['ok' => true, 'tables' => $rows, 'engine' => (string) ($profile['engine'] ?? '')]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postTableOp(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $driver->getEngine() !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            $op = $this->postString('op', '');
+            $tablesJson = $this->postString('tables', '[]');
+            $tables = json_decode($tablesJson, true);
+            if (!is_array($tables) || $tables === []) {
+                $single = $this->postString('table', '');
+                if ($single !== '') {
+                    $tables = [$single];
+                }
+            }
+            if ($tables === []) {
+                throw new InvalidArgumentException('At least one table is required.');
+            }
+            $options = [
+                'new_name' => $this->postString('new_name', ''),
+                'with_data' => $this->postString('with_data', '1') === '1',
+                'engine' => $this->postString('engine', ''),
+                'collation' => $this->postString('collation', ''),
+                'value' => $this->postString('value', ''),
+            ];
+            $results = [];
+            foreach ($tables as $t) {
+                $results[(string) $t] = $driver->tableOperation($database, (string) $t, $op, $options, $schemaArg);
+            }
+            $this->jsonResponse(200, ['ok' => true, 'results' => $results]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postGetDdl(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $database = $ctx['database'];
+            $schemaArg = $ctx['schema'];
+            $table = $ctx['table'];
+            $ddl = $driver->getTableDdl($database, $table, $schemaArg);
+            $indexes = $driver->getTableIndexes($database, $table, $schemaArg);
+            $fks = $driver->getTableForeignKeys($database, $table, $schemaArg);
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'table' => $table,
+                'engine' => $ctx['engine'],
+                'ddl' => $ddl,
+                'columns' => $ctx['columns'],
+                'indexes' => $indexes,
+                'foreign_keys' => $fks,
+            ]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postCreateTable(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $driver->getEngine() !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            $table = $this->postString('table', '');
+            if ($table === '') {
+                throw new InvalidArgumentException('Table name is required.');
+            }
+            $columns = json_decode($this->postString('columns', '[]'), true);
+            $options = json_decode($this->postString('options', '{}'), true);
+            if (!is_array($columns) || $columns === []) {
+                throw new InvalidArgumentException('At least one column is required.');
+            }
+            if (!is_array($options)) {
+                $options = [];
+            }
+            if ($this->postString('preview_only', '0') === '1') {
+                $engine = SqlDialect::normalizeEngine((string) ($profile['engine'] ?? ''));
+                $ddl = SqlDialect::buildCreateTableDdl($engine, $table, $columns, $options, $schemaArg);
+                $this->jsonResponse(200, ['ok' => true, 'ddl' => $ddl]);
+                return;
+            }
+            $ddl = $driver->createTable($database, $table, $columns, $options, $schemaArg);
+            $this->jsonResponse(200, ['ok' => true, 'table' => $table, 'ddl' => $ddl]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postAlterTable(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $spec = json_decode($this->postString('spec', '{}'), true);
+            if (!is_array($spec)) {
+                throw new InvalidArgumentException('Invalid alter spec.');
+            }
+            $ddl = $driver->alterTable($ctx['database'], $ctx['table'], $spec, $ctx['schema']);
+            $this->jsonResponse(200, ['ok' => true, 'ddl' => $ddl]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postManageIndex(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $spec = json_decode($this->postString('spec', '{}'), true);
+            if (!is_array($spec)) {
+                throw new InvalidArgumentException('Invalid index spec.');
+            }
+            $sql = $driver->manageIndex($ctx['database'], $ctx['table'], $spec, $ctx['schema']);
+            $this->jsonResponse(200, ['ok' => true, 'sql' => $sql]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postManageFk(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            $ctx = $this->resolveTableContext();
+            $driver = $ctx['driver'];
+            $spec = json_decode($this->postString('spec', '{}'), true);
+            if (!is_array($spec)) {
+                throw new InvalidArgumentException('Invalid foreign key spec.');
+            }
+            $sql = $driver->manageForeignKey($ctx['database'], $ctx['table'], $spec, $ctx['schema']);
+            $this->jsonResponse(200, ['ok' => true, 'sql' => $sql]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function decodeSqlPayload(): string
+    {
+        $hex = $this->postString('sql_hex', '');
+        if ($hex !== '') {
+            if (strlen($hex) % 2 !== 0 || preg_match('/^[0-9a-fA-F]+$/', $hex) !== 1) {
+                throw new InvalidArgumentException('Invalid hex-encoded SQL payload.');
+            }
+            $decoded = @hex2bin($hex);
+            if (!is_string($decoded)) {
+                throw new InvalidArgumentException('Unable to decode hex SQL payload.');
+            }
+            return $decoded;
+        }
+        return $this->postString('sql', '');
+    }
+
+    private function postRunSql(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $targetDb = $this->resolveTargetDatabase($profile);
+            if ($targetDb !== '' && $targetDb !== (string) ($profile['database'] ?? '')) {
+                $driver->selectDatabase($targetDb);
+            }
+            $sql = $this->decodeSqlPayload();
+            if (trim($sql) === '') {
+                throw new InvalidArgumentException('SQL query is required.');
+            }
+            $engine = $driver->getEngine();
+            $lexer = new SqlLexer($engine === SqlDialect::ENGINE_MYSQL);
+            $stmts = $lexer->lexString($sql);
+            if ($stmts === []) {
+                throw new InvalidArgumentException('No executable SQL statements found.');
+            }
+            $lockedDb = $this->getLockedDb();
+            $results = [];
+            foreach ($stmts as $stmtSql) {
+                if ($lockedDb !== '') {
+                    SsoManager::assertSqlAllowedWhenLocked($stmtSql, $lockedDb);
+                }
+                $t0 = microtime(true);
+                $res = $driver->executeRawQuery($stmtSql);
+                $ms = (int) round((microtime(true) - $t0) * 1000);
+                $results[] = [
+                    'sql' => $stmtSql,
+                    'columns' => $res['columns'] ?? [],
+                    'rows' => $res['rows'] ?? [],
+                    'affected' => (int) ($res['affected'] ?? 0),
+                    'duration_ms' => $ms,
+                ];
+            }
+            $this->jsonResponse(200, ['ok' => true, 'results' => $results]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postExplainSql(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $targetDb = $this->resolveTargetDatabase($profile);
+            if ($targetDb !== '' && $targetDb !== (string) ($profile['database'] ?? '')) {
+                $driver->selectDatabase($targetDb);
+            }
+            $sql = $this->decodeSqlPayload();
+            if (trim($sql) === '') {
+                throw new InvalidArgumentException('SQL query is required for EXPLAIN.');
+            }
+            $lockedDb = $this->getLockedDb();
+            if ($lockedDb !== '') {
+                SsoManager::assertSqlAllowedWhenLocked($sql, $lockedDb);
+            }
+            $plan = $driver->explainQuery($sql);
+            $this->jsonResponse(200, ['ok' => true, 'plan' => $plan, 'engine' => $driver->getEngine()]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postImportInit(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        try {
+            $svc = new ChunkedImportService($this->config);
+            $localPath = $this->postString('local_path', '');
+            if ($localPath !== '') {
+                $info = $svc->initLocalFileJob($localPath);
+            } else {
+                $filename = $this->postString('filename', 'import.sql');
+                $info = $svc->initJob($filename);
+            }
+            $this->jsonResponse(200, array_merge(['ok' => true], $info));
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postImportUploadChunk(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        try {
+            $jobId = $this->postString('job_id', '');
+            $bytes = '';
+            if (isset($_FILES['chunk']) && is_array($_FILES['chunk']) && (int) ($_FILES['chunk']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+                $tmp = (string) ($_FILES['chunk']['tmp_name'] ?? '');
+                if ($tmp !== '' && is_uploaded_file($tmp)) {
+                    $read = file_get_contents($tmp);
+                    if (is_string($read)) {
+                        $bytes = $read;
+                    }
+                }
+            } elseif (isset($_POST['chunk_hex'])) {
+                $hex = (string) $_POST['chunk_hex'];
+                if ($hex !== '' && strlen($hex) % 2 === 0 && preg_match('/^[0-9a-fA-F]+$/', $hex) === 1) {
+                    $dec = @hex2bin($hex);
+                    if (is_string($dec)) {
+                        $bytes = $dec;
+                    }
+                }
+            } elseif (isset($_POST['chunk'])) {
+                $bytes = (string) $_POST['chunk'];
+            }
+            $svc = new ChunkedImportService($this->config);
+            $size = $svc->appendChunk($jobId, $bytes);
+            $this->jsonResponse(200, ['ok' => true, 'bytes_received' => $size]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postImportExecuteStep(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $targetDb = $this->resolveTargetDatabase($profile);
+            if ($targetDb !== '') {
+                $driver->selectDatabase($targetDb);
+            }
+            $jobId = $this->postString('job_id', '');
+            $options = [
+                'continue_on_error' => $this->postString('continue_on_error', '0') === '1',
+                'disable_fk_checks' => $this->postString('disable_fk_checks', '0') === '1',
+                'wrap_transaction' => $this->postString('wrap_transaction', '0') === '1',
+                'locked_db' => $this->getLockedDb(),
+            ];
+            $svc = new ChunkedImportService($this->config);
+            $res = $svc->executeStep($driver, $jobId, $options);
+            $this->jsonResponse(200, array_merge(['ok' => true], $res));
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postImportAbort(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        try {
+            $svc = new ChunkedImportService($this->config);
+            $svc->abortJob($this->postString('job_id', ''));
+            $this->jsonResponse(200, ['ok' => true]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function postExportStream(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $driver->getEngine() !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            $tablesJson = $this->postString('tables', '[]');
+            $tables = json_decode($tablesJson, true);
+            if (!is_array($tables) || $tables === []) {
+                $all = $driver->listTables($database, $schemaArg);
+                $tables = [];
+                foreach ($all as $obj) {
+                    if (is_array($obj) && strtoupper((string) ($obj['type'] ?? '')) !== 'VIEW' && !empty($obj['name'])) {
+                        $tables[] = (string) $obj['name'];
+                    }
+                }
+            }
+            $options = [
+                'format' => $this->postString('format', 'sql'),
+                'compression' => $this->postString('compression', 'none'),
+                'structure' => $this->postString('structure', '1') === '1',
+                'data' => $this->postString('data', '1') === '1',
+                'drop_if_exists' => $this->postString('drop_if_exists', '0') === '1',
+                'bom' => $this->postString('bom', '0') === '1',
+                'formula_guard' => $this->postString('formula_guard', '1') === '1',
+            ];
+            $svc = new StreamingExportService($this->config);
+            $svc->streamExport($driver, $database, $tables, $options, $schemaArg);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postManageObject(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $engine = $driver->getEngine();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $engine !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+            $objType = strtolower($this->postString('object_type', 'view'));
+            $action = strtolower($this->postString('op', 'list'));
+            $name = $this->postString('name', '');
+
+            if ($action === 'list') {
+                $items = [];
+                if ($objType === 'view') {
+                    foreach ($driver->listTables($database, $schemaArg) as $t) {
+                        if (is_array($t) && strtoupper((string) ($t['type'] ?? '')) === 'VIEW') {
+                            $items[] = $t;
+                        }
+                    }
+                } elseif ($objType === 'trigger') {
+                    if ($engine === SqlDialect::ENGINE_SQLITE) {
+                        $items = $driver->executeRawQuery("SELECT name, tbl_name AS table_name, sql FROM sqlite_master WHERE type='trigger' ORDER BY name")['rows'];
+                    } elseif ($engine === SqlDialect::ENGINE_MYSQL) {
+                        $items = $driver->executeRawQuery('SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS table_name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS event, ACTION_STATEMENT AS sql FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ' . $driver->quoteValue($database))['rows'];
+                    } else {
+                        $items = $driver->executeRawQuery('SELECT trigger_name AS name, event_object_table AS table_name, action_timing AS timing, event_manipulation AS event, action_statement AS sql FROM information_schema.triggers WHERE trigger_schema = ' . $driver->quoteValue($schemaArg ?? 'public'))['rows'];
+                    }
+                } elseif ($objType === 'routine') {
+                    if ($engine === SqlDialect::ENGINE_MYSQL) {
+                        $items = $driver->executeRawQuery('SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS type, DATA_TYPE AS return_type FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ' . $driver->quoteValue($database))['rows'];
+                    } elseif ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+                        $items = $driver->executeRawQuery('SELECT routine_name AS name, routine_type AS type, data_type AS return_type FROM information_schema.routines WHERE routine_schema = ' . $driver->quoteValue($schemaArg ?? 'public'))['rows'];
+                    }
+                } elseif ($objType === 'event' && $engine === SqlDialect::ENGINE_MYSQL) {
+                    $items = $driver->executeRawQuery('SELECT EVENT_NAME AS name, STATUS AS status, EVENT_TYPE AS type, INTERVAL_VALUE AS interval_val, INTERVAL_FIELD AS interval_field FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ' . $driver->quoteValue($database))['rows'];
+                }
+                $this->jsonResponse(200, ['ok' => true, 'object_type' => $objType, 'items' => $items]);
+                return;
+            }
+
+            if ($name === '') {
+                throw new InvalidArgumentException('Object name is required.');
+            }
+            $qName = SqlDialect::quoteIdentifier($name, $engine);
+
+            if ($action === 'drop') {
+                switch ($objType) {
+                    case 'view':
+                        $driver->executeRawQuery('DROP VIEW ' . $qName);
+                        break;
+                    case 'trigger':
+                        $driver->executeRawQuery('DROP TRIGGER ' . $qName);
+                        break;
+                    case 'routine':
+                        $rType = strtoupper($this->postString('routine_type', 'PROCEDURE')) === 'FUNCTION' ? 'FUNCTION' : 'PROCEDURE';
+                        $driver->executeRawQuery('DROP ' . $rType . ' ' . $qName);
+                        break;
+                    case 'event':
+                        $driver->executeRawQuery('DROP EVENT ' . $qName);
+                        break;
+                    default:
+                        throw new InvalidArgumentException('Unsupported object type.');
+                }
+                $this->jsonResponse(200, ['ok' => true, 'dropped' => $name]);
+                return;
+            }
+
+            if ($action === 'create') {
+                $definition = $this->postString('definition', '');
+                if ($definition === '') {
+                    throw new InvalidArgumentException('Definition SQL is required.');
+                }
+                if ($objType === 'view') {
+                    $driver->executeRawQuery('CREATE VIEW ' . $qName . ' AS ' . $definition);
+                } elseif ($objType === 'trigger') {
+                    $timing = strtoupper($this->postString('timing', 'AFTER')) === 'BEFORE' ? 'BEFORE' : 'AFTER';
+                    $evRaw = strtoupper($this->postString('event', 'INSERT'));
+                    $ev = in_array($evRaw, ['INSERT', 'UPDATE', 'DELETE'], true) ? $evRaw : 'INSERT';
+                    $table = $this->postString('table', '');
+                    if ($table === '') {
+                        throw new InvalidArgumentException('Target table is required for trigger.');
+                    }
+                    $qTable = SqlDialect::quoteIdentifier($table, $engine);
+                    $driver->executeRawQuery('CREATE TRIGGER ' . $qName . ' ' . $timing . ' ' . $ev . ' ON ' . $qTable . ' FOR EACH ROW ' . $definition);
+                } else {
+                    $driver->executeRawQuery($definition);
+                }
+                $this->jsonResponse(200, ['ok' => true, 'created' => $name]);
+                return;
+            }
+
+            if ($action === 'execute_routine') {
+                $params = json_decode($this->postString('params', '[]'), true);
+                if (!is_array($params)) {
+                    $params = [];
+                }
+                $quotedParams = array_map(function ($p) use ($driver) {
+                    return $driver->quoteValue($p);
+                }, $params);
+                $rType = strtoupper($this->postString('routine_type', 'PROCEDURE'));
+                $sql = $rType === 'FUNCTION'
+                    ? 'SELECT ' . $qName . '(' . implode(', ', $quotedParams) . ') AS result'
+                    : 'CALL ' . $qName . '(' . implode(', ', $quotedParams) . ')';
+                $res = $driver->executeRawQuery($sql);
+                $this->jsonResponse(200, ['ok' => true, 'result' => $res]);
+                return;
+            }
+
+            if ($action === 'toggle_event' && $objType === 'event') {
+                $enable = $this->postString('enable', '1') === '1' ? 'ENABLE' : 'DISABLE';
+                $driver->executeRawQuery('ALTER EVENT ' . $qName . ' ' . $enable);
+                $this->jsonResponse(200, ['ok' => true, 'status' => $enable]);
+                return;
+            }
+
+            throw new InvalidArgumentException('Unsupported object action: ' . $action);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postManagePrivileges(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Privilege management is disabled in single-database locked mode.']);
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $engine = $driver->getEngine();
+            $op = strtolower($this->postString('op', 'list'));
+
+            if ($engine === SqlDialect::ENGINE_SQLITE) {
+                $this->jsonResponse(200, [
+                    'ok' => true,
+                    'engine' => $engine,
+                    'users' => [],
+                    'restricted' => true,
+                    'notice' => 'SQLite uses filesystem permissions rather than database user accounts.',
+                ]);
+                return;
+            }
+
+            if ($op === 'list') {
+                try {
+                    if ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+                        $rows = $driver->executeRawQuery('SELECT rolname AS user, rolsuper, rolcreatedb, rolcreaterole, rolcanlogin FROM pg_roles ORDER BY rolname')['rows'];
+                        $users = [];
+                        foreach ($rows as $r) {
+                            $risks = [];
+                            if (!empty($r['rolsuper'])) {
+                                $risks[] = 'SUPERUSER';
+                            }
+                            $users[] = [
+                                'user' => (string) ($r['user'] ?? ''),
+                                'host' => 'role',
+                                'can_login' => !empty($r['rolcanlogin']),
+                                'risks' => $risks,
+                            ];
+                        }
+                        $this->jsonResponse(200, ['ok' => true, 'engine' => $engine, 'users' => $users, 'restricted' => false]);
+                        return;
+                    }
+
+                    // MySQL/MariaDB: never select password or authentication_string hashes!
+                    $rows = $driver->executeRawQuery('SELECT user, host, Super_priv, Grant_priv, Create_user_priv FROM mysql.user ORDER BY user, host')['rows'];
+                    $users = [];
+                    foreach ($rows as $r) {
+                        $u = (string) ($r['user'] ?? '');
+                        $h = (string) ($r['host'] ?? '');
+                        $risks = [];
+                        if ($u === '') {
+                            $risks[] = 'ANONYMOUS';
+                        }
+                        if ($h === '%' && strtoupper((string) ($r['Super_priv'] ?? '')) === 'Y') {
+                            $risks[] = 'WILDCARD_SUPER';
+                        }
+                        $users[] = ['user' => $u, 'host' => $h, 'risks' => $risks];
+                    }
+                    $this->jsonResponse(200, ['ok' => true, 'engine' => $engine, 'users' => $users, 'restricted' => false]);
+                } catch (Throwable $e) {
+                    $this->jsonResponse(200, [
+                        'ok' => true,
+                        'engine' => $engine,
+                        'users' => [],
+                        'restricted' => true,
+                        'notice' => 'Privilege listing restricted by server permissions: ' . $e->getMessage(),
+                    ]);
+                }
+                return;
+            }
+
+            $user = $this->postString('user', '');
+            $host = $this->postString('host', 'localhost');
+            $password = $this->postString('password', '');
+            $priv = strtoupper(trim($this->postString('privilege', 'SELECT')));
+            $targetDb = $this->postString('target_db', '*');
+            $previewOnly = $this->postString('preview_only', '0') === '1';
+
+            if ($user === '') {
+                throw new InvalidArgumentException('Username is required.');
+            }
+
+            $ddl = '';
+            if ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+                $qUser = SqlDialect::quoteIdentifier($user, $engine);
+                if ($op === 'create_user') {
+                    $ddl = 'CREATE ROLE ' . $qUser . ' WITH LOGIN PASSWORD ' . $driver->quoteValue($password);
+                } elseif ($op === 'drop_user') {
+                    $ddl = 'DROP ROLE ' . $qUser;
+                } elseif ($op === 'grant') {
+                    $qDb = $targetDb === '*' ? 'ALL TABLES IN SCHEMA public' : SqlDialect::quoteIdentifier($targetDb, $engine);
+                    $ddl = 'GRANT ' . preg_replace('/[^A-Z_, ]/', '', $priv) . ' ON ' . $qDb . ' TO ' . $qUser;
+                }
+            } else {
+                $account = $driver->quoteValue($user) . '@' . $driver->quoteValue($host);
+                if ($op === 'create_user') {
+                    $ddl = 'CREATE USER ' . $account . ' IDENTIFIED BY ' . $driver->quoteValue($password);
+                } elseif ($op === 'drop_user') {
+                    $ddl = 'DROP USER ' . $account;
+                } elseif ($op === 'grant' || $op === 'revoke') {
+                    $cleanPriv = preg_replace('/[^A-Z_, ]/', '', $priv);
+                    $dbScope = $targetDb === '*' ? '*.*' : SqlDialect::quoteIdentifier($targetDb, $engine) . '.*';
+                    $ddl = ($op === 'revoke' ? 'REVOKE ' : 'GRANT ') . $cleanPriv . ' ON ' . $dbScope . ($op === 'revoke' ? ' FROM ' : ' TO ') . $account;
+                }
+            }
+
+            if ($ddl === '') {
+                throw new InvalidArgumentException('Unsupported privilege operation.');
+            }
+            if (!$previewOnly) {
+                $driver->executeRawQuery($ddl);
+            }
+            // Never echo raw password in DDL preview response
+            $safePreview = $password !== '' ? str_replace($driver->quoteValue($password), "'***'", $ddl) : $ddl;
+            $this->jsonResponse(200, ['ok' => true, 'ddl_preview' => $safePreview, 'executed' => !$previewOnly]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postMonitorSnapshot(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Server monitor is disabled in single-database locked mode.']);
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->postString('database', (string) ($profile['database'] ?? ''));
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $svc = new ServerMonitorService();
+            $snap = $svc->getSnapshot($driver, $database, $schema !== '' ? $schema : null);
+            $this->jsonResponse(200, array_merge(['ok' => true], $snap));
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postMonitorKill(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Server monitor is disabled in single-database locked mode.']);
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $pid = (int) $this->postString('pid', '0');
+            $kind = $this->postString('kind', 'query');
+            $svc = new ServerMonitorService();
+            $res = $svc->killProcess($driver, $pid, $kind);
+            $this->jsonResponse(200, $res);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postMonitorSetVar(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        if ($this->getLockedDb() !== '') {
+            $this->jsonResponse(403, ['ok' => false, 'error' => 'Server monitor is disabled in single-database locked mode.']);
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $name = $this->postString('name', '');
+            $value = $this->postString('value', '');
+            $scope = $this->postString('scope', 'SESSION');
+            $svc = new ServerMonitorService();
+            $svc->setVariable($driver, $name, $value, $scope);
+            $this->jsonResponse(200, ['ok' => true]);
+        } catch (Throwable $e) {
+            $this->jsonResponse(400, ['ok' => false, 'error' => $e->getMessage()]);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function postSchemaGraph(): void
+    {
+        if (!$this->requireAuthenticated()) {
+            return;
+        }
+        $driver = null;
+        try {
+            [$driver, $profile] = $this->driverForRequest();
+            $database = $this->resolveTargetDatabase($profile);
+            if ($database !== '' && $driver->getEngine() !== SqlDialect::ENGINE_SQLITE) {
+                $driver->selectDatabase($database);
+            }
+            $schema = $this->postString('schema', (string) ($profile['schema'] ?? ''));
+            $schemaArg = $schema !== '' ? $schema : null;
+
+            $objects = $driver->listTables($database, $schemaArg);
+            $tables = [];
+            $edges = [];
+            if ($driver instanceof MySqlDriver && $database !== '') {
+                $dbLit = $driver->quoteValue($database);
+                $colRes = $driver->executeRawQuery(
+                    'SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA '
+                    . 'FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ' . $dbLit . ' '
+                    . 'ORDER BY TABLE_NAME ASC, ORDINAL_POSITION ASC'
+                );
+                $colsByTable = [];
+                foreach ($colRes['rows'] ?? [] as $r) {
+                    $tn = (string) ($r['TABLE_NAME'] ?? '');
+                    if ($tn === '') {
+                        continue;
+                    }
+                    $key = (string) ($r['COLUMN_KEY'] ?? '');
+                    $colsByTable[$tn][] = [
+                        'name' => (string) ($r['COLUMN_NAME'] ?? ''),
+                        'type' => (string) ($r['COLUMN_TYPE'] ?? ''),
+                        'nullable' => strtoupper((string) ($r['IS_NULLABLE'] ?? '')) === 'YES',
+                        'primary' => strtoupper($key) === 'PRI',
+                        'key' => $key,
+                        'default' => $r['COLUMN_DEFAULT'] ?? null,
+                        'extra' => (string) ($r['EXTRA'] ?? ''),
+                    ];
+                }
+                foreach ($objects as $obj) {
+                    if (!is_array($obj) || strtoupper((string) ($obj['type'] ?? '')) === 'VIEW') {
+                        continue;
+                    }
+                    $tName = (string) ($obj['name'] ?? '');
+                    if ($tName === '') {
+                        continue;
+                    }
+                    $tables[] = ['name' => $tName, 'columns' => $colsByTable[$tName] ?? []];
+                }
+                $fkRes = $driver->executeRawQuery(
+                    'SELECT k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, '
+                    . 'COALESCE(r.DELETE_RULE, \'RESTRICT\') AS DELETE_RULE, '
+                    . 'COALESCE(r.UPDATE_RULE, \'RESTRICT\') AS UPDATE_RULE '
+                    . 'FROM information_schema.KEY_COLUMN_USAGE k '
+                    . 'LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS r '
+                    . 'ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME '
+                    . 'AND r.TABLE_NAME = k.TABLE_NAME '
+                    . 'WHERE k.TABLE_SCHEMA = ' . $dbLit . ' AND k.REFERENCED_TABLE_NAME IS NOT NULL '
+                    . 'ORDER BY k.TABLE_NAME ASC, k.ORDINAL_POSITION ASC'
+                );
+                foreach ($fkRes['rows'] ?? [] as $fk) {
+                    $ft = (string) ($fk['TABLE_NAME'] ?? '');
+                    $fc = (string) ($fk['COLUMN_NAME'] ?? '');
+                    $tt = (string) ($fk['REFERENCED_TABLE_NAME'] ?? '');
+                    $tc = (string) ($fk['REFERENCED_COLUMN_NAME'] ?? '');
+                    if ($ft !== '' && $fc !== '' && $tt !== '' && $tc !== '') {
+                        $edges[] = [
+                            'from_table' => $ft,
+                            'from_column' => $fc,
+                            'to_table' => $tt,
+                            'to_column' => $tc,
+                            'on_delete' => (string) ($fk['DELETE_RULE'] ?? 'RESTRICT'),
+                            'on_update' => (string) ($fk['UPDATE_RULE'] ?? 'RESTRICT'),
+                        ];
+                    }
+                }
+            } else {
+                foreach ($objects as $obj) {
+                    if (!is_array($obj) || strtoupper((string) ($obj['type'] ?? '')) === 'VIEW') {
+                        continue;
+                    }
+                    $tName = (string) ($obj['name'] ?? '');
+                    if ($tName === '') {
+                        continue;
+                    }
+                    $cols = $driver->getTableColumns($database, $tName, $schemaArg);
+                    $fks = $driver->getTableForeignKeys($database, $tName, $schemaArg);
+                    $tables[] = ['name' => $tName, 'columns' => $cols];
+                    foreach ($fks as $fk) {
+                        $fromCol = !empty($fk['columns']) && is_array($fk['columns']) ? (string) $fk['columns'][0] : (string) ($fk['column'] ?? '');
+                        $toTable = (string) ($fk['referenced_table'] ?? $fk['ref_table'] ?? '');
+                        $toCol = !empty($fk['referenced_columns']) && is_array($fk['referenced_columns']) ? (string) $fk['referenced_columns'][0] : (string) ($fk['ref_column'] ?? '');
+                        if ($fromCol !== '' && $toTable !== '' && $toCol !== '') {
+                            $edges[] = [
+                                'from_table' => $tName,
+                                'from_column' => $fromCol,
+                                'to_table' => $toTable,
+                                'to_column' => $toCol,
+                                'on_delete' => (string) ($fk['on_delete'] ?? 'RESTRICT'),
+                                'on_update' => (string) ($fk['on_update'] ?? 'RESTRICT'),
+                            ];
+                        }
+                    }
+                }
+            }
+            $this->jsonResponse(200, ['ok' => true, 'tables' => $tables, 'edges' => $edges]);
+        } catch (Throwable $e) {
+            $this->jsonErrorResponse($e);
+        } finally {
+            if ($driver !== null) {
+                $driver->close();
+            }
+        }
+    }
+
+    private function requireAuthenticated(): bool
+    {
+        if (!$this->auth->isAuthenticated()) {
+            $this->jsonResponse(401, ['ok' => false, 'error' => 'Authentication required.']);
+            return false;
+        }
+        return true;
+    }
+
+    private function postString(string $key, string $default = ''): string
+    {
+        $value = $_POST[$key] ?? null;
+        if (!is_string($value)) {
+            return $default;
+        }
+        return trim($value);
+    }
+
+    private function sanitizeConnectionId(string $raw): string
+    {
+        $clean = preg_replace('/[^A-Za-z0-9_-]/', '_', trim($raw));
+        if (!is_string($clean)) {
+            return '';
+        }
+        return substr($clean, 0, 64);
+    }
+
+    /**
+     * @return array{0: string, 1: array, 2: string}
+     */
+    private function buildConnectionFromPost(): array
+    {
+        $engineRaw = $this->postString('engine', 'mysql');
+        if ($engineRaw === '') {
+            $engineRaw = 'mysql';
+        }
+        $engine = SqlDialect::normalizeEngine($engineRaw);
+        if ($engine === SqlDialect::ENGINE_SQLITE && !$this->config->isSqliteEnabled()) {
+            throw new RuntimeException('SQLite support is disabled.');
+        }
+        $database = '';
+        if ($engine === SqlDialect::ENGINE_SQLITE) {
+            $candidates = ['sqlite_path', 'path', 'file', 'database', 'db'];
+            foreach ($candidates as $candidate) {
+                $candidateValue = $this->postString($candidate, '');
+                if ($candidateValue !== '') {
+                    $database = $candidateValue;
+                    break;
+                }
+            }
+            if ($database === '') {
+                throw new InvalidArgumentException('SQLite database path is required.');
+            }
+        } else {
+            $database = $this->postString('database', $this->postString('db', ''));
+        }
+        $defaultPort = 3306;
+        if ($engine === SqlDialect::ENGINE_POSTGRESQL) {
+            $defaultPort = 5432;
+        } elseif ($engine === SqlDialect::ENGINE_SQLITE) {
+            $defaultPort = 0;
+        }
+        $portRaw = $this->postString('port', '');
+        $port = $portRaw === '' ? $defaultPort : (int) $portRaw;
+        if ($port < 0 || $port > 65535) {
+            throw new InvalidArgumentException('Port must be between 0 and 65535.');
+        }
+        $sslRaw = $_POST['ssl'] ?? '';
+        $ssl = $sslRaw === '1' || $sslRaw === 'true' || $sslRaw === 'on' || $sslRaw === true || $sslRaw === 1;
+        $label = $this->postString('label', $this->postString('profile_label', $this->postString('name', '')));
+        if ($label === '') {
+            if ($engine === SqlDialect::ENGINE_SQLITE) {
+                $label = basename($database);
+            } elseif ($database !== '') {
+                $label = $database;
+            } else {
+                $label = $engine;
+            }
+        }
+        $schema = $this->postString('schema', '');
+        if ($engine === SqlDialect::ENGINE_POSTGRESQL && $schema === '') {
+            $schema = 'public';
+        }
+        $profile = [
+            'engine' => $engine,
+            'label' => $label,
+            'host' => $this->postString('host', ''),
+            'port' => $port,
+            'socket' => $this->postString('socket', $this->postString('unix_socket', '')),
+            'database' => $database,
+            'schema' => $schema,
+            'username' => $this->postString('username', $this->postString('user', '')),
+            'ssl' => $ssl,
+            'sslmode' => $this->postString('sslmode', $this->postString('ssl_mode', '')),
+            'ssl_ca' => $this->postString('ssl_ca', ''),
+        ];
+        if ($engine === SqlDialect::ENGINE_POSTGRESQL && $database === '' && $profile['username'] !== '') {
+            $profile['database'] = $profile['username'];
+        }
+        $password = (string) ($_POST['password'] ?? '');
+        $requestedId = $this->sanitizeConnectionId($this->postString('connection_id', $this->postString('id', '')));
+        $connectionId = $requestedId !== '' ? $requestedId : 'conn-' . bin2hex(random_bytes(8));
+        return [$connectionId, $profile, $password];
+    }
+
+    /**
+     * @param array $profile
+     */
+    private function connectDriver(array $profile): DatabaseDriverInterface
+    {
+        $engine = SqlDialect::normalizeEngine((string) ($profile['engine'] ?? ''));
+        $guard = null;
+        if ($engine === SqlDialect::ENGINE_SQLITE) {
+            $guard = new PathGuard($this->config->getSqliteRootDir());
+        }
+        return DriverFactory::connect($profile, $guard);
+    }
+
+    /**
+     * @return array{0: DatabaseDriverInterface, 1: array}
+     */
+    private function driverForRequest(): array
+    {
+        $requestedId = $this->sanitizeConnectionId($this->postString('connection_id', $this->postString('id', '')));
+        $connectionId = $requestedId !== '' ? $requestedId : (string) ($_SESSION['dd_active_connection'] ?? '');
+        if ($connectionId === '') {
+            throw new RuntimeException('No active connection selected.');
+        }
+        $connections = $this->vault->listConnections();
+        if (!isset($connections[$connectionId])) {
+            throw new RuntimeException('Connection profile not found.');
+        }
+        $profile = $connections[$connectionId];
+        $profile['password'] = $this->vault->getConnectionPassword($connectionId);
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+        $driver = $this->connectDriver($profile);
+        unset($profile['password']);
+        return [$driver, $profile];
+    }
+
+    private function safeServerVersion(DatabaseDriverInterface $driver): string
+    {
+        try {
+            return $driver->getServerVersion();
+        } catch (Throwable $e) {
+            return '';
+        }
+    }
+
+    /**
+     * @return array
+     */
+    private function safeListDatabases(DatabaseDriverInterface $driver): array
+    {
+        try {
+            $rows = $driver->listDatabases();
+        } catch (Throwable $e) {
+            return [];
+        }
+        $databases = [];
+        foreach ($rows as $row) {
+            if (is_array($row) && isset($row['name'])) {
+                $databases[] = ['name' => (string) $row['name']];
+            } elseif (is_string($row)) {
+                $databases[] = ['name' => $row];
+            }
+        }
+        return $databases;
+    }
+
+    /**
+     * @param array $rows
+     * @return array
+     */
+    private function normalizeObjectRows(array $rows): array
+    {
+        $normalized = [];
+        foreach ($rows as $row) {
+            if (is_array($row)) {
+                $normalized[] = $this->normalizeObjectRow($row);
+            }
+        }
+        return $normalized;
+    }
+
+    /**
+     * @param array $row
+     * @return array
+     */
+    private function normalizeObjectRow(array $row): array
+    {
+        $normalized = [];
+        foreach ($row as $key => $value) {
+            if (is_string($value) || is_int($value) || is_bool($value) || $value === null) {
+                $normalized[(string) $key] = $value;
+            } elseif (is_float($value)) {
+                $normalized[(string) $key] = (string) $value;
+            } else {
+                $normalized[(string) $key] = (string) $value;
+            }
+        }
+        if (!isset($normalized['name'])) {
+            $normalized['name'] = '';
+        }
+        return $normalized;
+    }
+
+    /**
+     * @return array
+     */
+    private function safeRawRows(DatabaseDriverInterface $driver, string $sql): array
+    {
+        try {
+            $result = $driver->executeRawQuery($sql);
+        } catch (Throwable $e) {
+            return [];
+        }
+        if (!isset($result['rows']) || !is_array($result['rows'])) {
+            return [];
+        }
+        return $this->normalizeObjectRows($result['rows']);
+    }
+
+    /**
+     * @return array
+     */
+    private function connectionListPayload(): array
+    {
+        $list = [];
+        foreach ($this->vault->listConnections() as $id => $profile) {
+            $entry = $profile;
+            $entry['id'] = (string) $id;
+            $entry['connection_id'] = (string) $id;
+            $list[] = $entry;
+        }
+        return $list;
+    }
+
+    private function postHealth(): void
+    {
+        if (!$this->auth->isAuthenticated()) {
+            $this->jsonResponse(401, ['ok' => false, 'error' => 'Authentication required.']);
+            return;
+        }
+        $this->jsonResponse(200, [
+            'ok' => true,
+            'app_auth_enabled' => $this->config->isAppAuthEnabled(),
+            'sqlite_enabled' => $this->config->isSqliteEnabled(),
+            'limits' => $this->config->getRuntimeLimits(),
+            'csrf_token' => $this->auth->getCsrfToken(),
+        ]);
+    }
+
+    private function handleGet(): void
+    {
+        $state = $this->resolveViewState();
+        $accept = (string) ($_SERVER['HTTP_ACCEPT'] ?? '');
+        $format = (string) ($_GET['format'] ?? '');
+        $action = (string) ($_GET['action'] ?? '');
+
+        if ($format === 'json' || $action === 'health' || strpos($accept, 'application/json') !== false) {
+            $activeConnection = (string) ($_SESSION['dd_active_connection'] ?? '');
+            $this->jsonResponse(200, [
+                'ok' => true,
+                'state' => $state,
+                'app_auth_enabled' => $this->config->isAppAuthEnabled(),
+                'sqlite_enabled' => $this->config->isSqliteEnabled(),
+                'self_url' => $this->selfUrl(),
+                'active_connection' => $activeConnection !== '' ? $activeConnection : null,
+                'connections' => $this->connectionListPayload(),
+                'csrf_token' => $this->auth->getCsrfToken(),
+            ]);
+            return;
+        }
+
+        $this->renderHtmlShell($state);
+    }
+
 
 }
