@@ -8939,5 +8939,2451 @@ final class DataDockController
         $this->renderHtmlShell($state);
     }
 
+    private function resolveViewState(): string
+    {
+        if ($this->auth->needsSetup()) {
+            return 'setup';
+        }
+        if (!$this->auth->isAuthenticated()) {
+            return 'login';
+        }
+        return 'workspace';
+    }
+
+    private function selfUrl(): string
+    {
+        $scriptName = (string) ($_SERVER['SCRIPT_NAME'] ?? '');
+        if ($scriptName === '') {
+            $scriptName = (string) ($_SERVER['PHP_SELF'] ?? '');
+        }
+        if ($scriptName === '' || $scriptName === '/') {
+            return 'datadock.php';
+        }
+        return $scriptName;
+    }
+
+    private function esc(string $value): string
+    {
+        return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+    }
+
+    private function icon(string $name, string $class = ''): string
+    {
+        $classes = trim('icon ' . $class);
+        return '<svg class="' . $this->esc($classes) . '" aria-hidden="true" focusable="false">'
+            . '<use href="#' . $this->esc($name) . '"></use></svg>';
+    }
+
+    private function getBrandBadgeHtml(): string
+    {
+        return '<div class="brand-badge" aria-hidden="true">'
+            . '<svg width="20" height="20" viewBox="0 0 24 24" fill="none">'
+            . '<ellipse cx="12" cy="5.8" rx="8.2" ry="2.7" fill="#ffffff"/>'
+            . '<path d="M3.8 7.3A8.2 2.7 0 0 0 20.2 7.3V11.5A8.2 2.7 0 0 1 3.8 11.5Z" fill="#ffffff"/>'
+            . '<path d="M3.8 13A8.2 2.7 0 0 0 20.2 13V18.1A8.2 2.7 0 0 1 3.8 18.1Z" fill="#ffffff"/>'
+            . '<rect x="12.8" y="13.2" width="8.4" height="7.6" rx="2.2" fill="#181c22"/>'
+            . '<rect x="14.4" y="14.8" width="5.2" height="4.4" rx="1.2" fill="#ffffff"/>'
+            . '</svg>'
+            . '</div>';
+    }
+
+    private function renderHtmlShell(string $state): void
+    {
+        header('Content-Type: text/html; charset=UTF-8');
+        $title = 'DataDock';
+        if ($state === 'setup') {
+            $title = 'DataDock — Initial Setup';
+        } elseif ($state === 'login') {
+            $title = 'DataDock — Sign In';
+        }
+
+        $selfUrl = $this->selfUrl();
+        $csrfToken = $this->auth->getCsrfToken();
+        $themeJs = <<<'JS'
+(function () {
+  try {
+    var stored = localStorage.getItem('dd_theme');
+    var theme = stored === 'light' || stored === 'dark' ? stored : 'auto';
+    document.documentElement.dataset.theme = theme;
+  } catch (error) {
+    document.documentElement.dataset.theme = 'auto';
+  }
+})();
+JS;
+
+        $faviconSvg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23181c22'/%3E%3Cellipse cx='12' cy='5.8' rx='8.2' ry='2.7' fill='%23ffffff'/%3E%3Cpath d='M3.8 7.3A8.2 2.7 0 0 0 20.2 7.3V11.5A8.2 2.7 0 0 1 3.8 11.5Z' fill='%23ffffff'/%3E%3Cpath d='M3.8 13A8.2 2.7 0 0 0 20.2 13V18.1A8.2 2.7 0 0 1 3.8 18.1Z' fill='%23ffffff'/%3E%3Crect x='12.8' y='13.2' width='8.4' height='7.6' rx='2.2' fill='%23181c22'/%3E%3Crect x='14.4' y='14.8' width='5.2' height='4.4' rx='1.2' fill='%23ffffff'/%3E%3C/svg%3E";
+        $head = '<!DOCTYPE html>' . "\n"
+            . '<html lang="en" data-theme="auto"><head>'
+            . '<meta charset="UTF-8">'
+            . '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">'
+            . '<meta name="robots" content="noindex, nofollow, noarchive">'
+            . '<meta name="referrer" content="no-referrer">'
+            . '<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" data-theme-meta="light">'
+            . '<meta name="theme-color" content="#0c0e11" media="(prefers-color-scheme: dark)" data-theme-meta="dark">'
+            . '<link rel="icon" type="image/svg+xml" href="' . $faviconSvg . '">'
+            . '<title>' . $this->esc($title) . '</title>'
+            . '<meta name="csrf-token" content="' . $this->esc($csrfToken) . '">'
+            . '<meta name="datadock-self-url" content="' . $this->esc($selfUrl) . '">'
+            . '<script>' . $themeJs . '</script>'
+            . '<style>' . $this->renderCss() . '</style>'
+            . '</head>';
+
+        $noscript = '<noscript><div class="noscript-banner" role="alert">JavaScript is required to use DataDock. Please enable JavaScript in your browser.</div></noscript>';
+
+        if ($state === 'setup' || $state === 'login') {
+            $body = $this->renderAuthBody($state, $selfUrl, $csrfToken);
+            echo $head . '<body class="auth-body">' . $noscript . $this->renderIconSprite() . $body
+                . $this->renderToastTemplate()
+                . '<script>' . $this->renderJs() . '</script>'
+                . '</body></html>';
+            return;
+        }
+
+        echo $head . '<body class="app-body">' . $noscript . $this->renderIconSprite() . $this->renderWorkspaceBody($selfUrl, $csrfToken)
+            . $this->renderToastTemplate()
+            . '<script>' . $this->renderJs() . '</script>'
+            . '</body></html>';
+    }
+
+    private function renderToastTemplate(): string
+    {
+        $toast = <<<'HTML'
+<div id="toasts" class="toasts" popover="manual" aria-live="polite"></div>
+HTML;
+        return $toast;
+    }
+
+    private function renderIconSprite(): string
+    {
+        $sprite = <<<'SVG'
+<svg class="svg-sprite" aria-hidden="true" focusable="false" width="0" height="0"><defs>
+<symbol id="i-database" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8v-13"/><path d="M4.5 12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8"/></g></symbol>
+<symbol id="i-table" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M9.5 9.5v10M15.5 9.5v10"/></g></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></g></symbol>
+<symbol id="i-eye-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l16 16"/><path d="M10.6 6.2A9.8 9.8 0 0 1 12 6c6 0 9.5 6 9.5 6a17.4 17.4 0 0 1-2.7 3.2M6.3 8.1A16.6 16.6 0 0 0 2.5 12S6 18 12 18c1.2 0 2.3-.3 3.3-.7"/></g></symbol>
+<symbol id="i-menu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></g></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></g></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-3.8-3.8"/></g></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g></symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9.5l6 6 6-6"/></g></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3.6"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></g></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8a8.5 8.5 0 1 0 10.7 10.7z"/></g></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.8"/><path d="M5 20c1.2-3.4 3.8-5 7-5s5.8 1.6 7 5"/></g></symbol>
+<symbol id="i-logout" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 16l-4-4 4-4M6 12h10"/></g></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.2-5 3.3 9L14.7 12H21"/></g></symbol>
+<symbol id="i-schema" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.6"/><circle cx="18" cy="6" r="2.6"/><circle cx="12" cy="18" r="2.6"/><path d="M8.3 6.8l2.2 8.4M15.7 6.8l-2.2 8.4M8.6 6h6.8"/></g></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.8"/><path d="M12 11v5M12 8h.01"/></g></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7M12 14.5v2"/></g></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 11.5L12 16l4.5-4.5M4.5 19.5h15"/></g></symbol>
+<symbol id="i-upload" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M4.5 19.5h15"/></g></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M7 9.5l3.2 2.5L7 14.5M12.5 15h4"/></g></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5"/></g></symbol>
+<symbol id="i-key" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15.5" r="4.2"/><path d="M11 12.5L19.5 4M16.5 6.5l3 3M13.5 9.5l2.4 2.4"/></g></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9v8.5A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5Z"/></g></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5"/></g></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></g></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4L2.8 20h18.4Z"/><path d="M12 10v4.2M12 17.2h.01"/></g></symbol>
+<symbol id="i-panel" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></g></symbol>
+<symbol id="i-server" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="17" height="6.5" rx="1.5"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.5"/><path d="M7 7.25h.01M7 16.75h.01M10.5 7.25h6M10.5 16.75h6"/></g></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l7 3v5.5c0 4.6-3 8.2-7 9.5-4-1.3-7-4.9-7-9.5V6.5l7-3z"/></g></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor"><circle cx="12" cy="5.5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="18.5" r="1.5"/></g></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 4h5M7 7l1 13h8l1-13"/></g></symbol>
+<symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 8L4 12l4.5 4M15.5 8L20 12l-4.5 4M13.5 5.5l-3 13"/></g></symbol>
+<symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></g></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></g></symbol>
+<symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></g></symbol>
+<symbol id="i-expand" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></g></symbol>
+<symbol id="i-chevron-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></g></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></g></symbol>
+</defs></svg>
+SVG;
+        return $sprite;
+    }
+
+    private function renderCss(): string
+    {
+        $css = <<<'CSS'
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f6f7f9, #0c0e11);
+  --surface: light-dark(#ffffff, #14171c);
+  --surface-2: light-dark(#eef0f3, #1c2028);
+  --surface-hover: light-dark(#f3f5f8, #1a1e25);
+  --border: light-dark(#dfe3e8, #272c36);
+  --border-strong: light-dark(#c4cbd5, #3a4150);
+  --text: light-dark(#111317, #f0f2f5);
+  --text-2: light-dark(#3b4252, #c5ccd6);
+  --muted: light-dark(#646b78, #8a93a2);
+  --accent: light-dark(#181c22, #f0f2f5);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: light-dark(#c4cbd5, #3a4150);
+  --primary-bg: light-dark(#181c22, #f0f2f5);
+  --primary-hover: light-dark(#262b34, #dbe0e6);
+  --primary-fg: light-dark(#ffffff, #111317);
+  --danger: light-dark(#be123c, #fb7185);
+  --danger-btn: #be123c;
+  --danger-soft: light-dark(rgba(190, 18, 60, 0.08), rgba(251, 113, 133, 0.12));
+  --danger-bg: light-dark(#fff1f2, rgba(136, 19, 55, 0.28));
+  --danger-border: light-dark(#fecdd3, rgba(251, 113, 133, 0.32));
+  --ok: light-dark(#0f766e, #2dd4bf);
+  --ok-bg: light-dark(#f0fdfa, rgba(15, 118, 110, 0.22));
+  --ok-border: light-dark(#99f6e4, rgba(45, 212, 191, 0.35));
+  --warning: light-dark(#b45309, #fbbf24);
+  --warning-bg: light-dark(#fffbeb, rgba(180, 83, 9, 0.22));
+  --warning-border: light-dark(#fde68a, rgba(251, 191, 36, 0.35));
+  --shadow-sm: light-dark(0 1px 2px rgba(17, 19, 23, 0.05), 0 1px 2px rgba(0, 0, 0, 0.35));
+  --shadow-md: light-dark(0 8px 24px -6px rgba(17, 19, 23, 0.12), 0 10px 28px -6px rgba(0, 0, 0, 0.55));
+  --shadow-lg: light-dark(0 20px 48px -12px rgba(17, 19, 23, 0.2), 0 24px 56px -12px rgba(0, 0, 0, 0.72));
+  --radius: 10px;
+  --radius-sm: 8px;
+  --sidebar-w: 18.5rem;
+  --topbar-h: 3.5rem;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="auto"] { color-scheme: light dark; }
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { overflow-x: clip; scrollbar-gutter: stable; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3 { line-height: 1.25; }
+a { color: var(--accent); }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
+.sr-only {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+.skip-link {
+  position: fixed;
+  inset-block-start: 0.5rem;
+  inset-inline-start: 0.5rem;
+  z-index: 400;
+  padding: 0.6rem 0.9rem;
+  border-radius: var(--radius-sm);
+  background: var(--primary-bg);
+  color: var(--primary-fg);
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-260%);
+}
+.skip-link:focus-visible { transform: none; }
+.svg-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.icon { width: 1.125rem; height: 1.125rem; flex: none; vertical-align: -0.22em; }
+.tabular, .num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.hint { color: var(--muted); font-size: 0.8125rem; margin: 0.3rem 0 0; }
+.btn, .btn-primary, .btn-danger, .btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.2;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.btn.btn-primary, .btn-primary { background: var(--primary-bg); border-color: var(--primary-bg); color: var(--primary-fg); font-weight: 600; }
+.btn.btn-danger, .btn-danger { background: var(--danger-btn); border-color: var(--danger-btn); color: #ffffff; font-weight: 600; }
+.btn.btn-ghost, .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+.btn[disabled], .btn-primary[disabled], .btn-danger[disabled] { opacity: 0.65; cursor: progress; }
+.icon-btn, .btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.field { display: grid; gap: 0.35rem; }
+.field label, .field legend { font-size: 12px; font-weight: 500; color: var(--muted); }
+input[type="text"], input[type="password"], input[type="number"],
+input[type="search"], input[type="url"], input[type="email"], select, textarea:not(.editor-textarea) {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus,
+input[type="search"]:focus, input[type="url"]:focus, input[type="email"]:focus, select:focus, textarea:not(.editor-textarea):focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
+}
+.panel input[type="file"], .dialog-body input[type="file"] {
+  font-size: 13px;
+  color: var(--text-2);
+  padding: 5px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  cursor: pointer;
+}
+.check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 13px;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+.field input[type="text"], .field input[type="password"], .field input[type="number"],
+.field input[type="search"], .field input[type="url"], .field select, .field textarea {
+  width: 100%;
+}
+.field textarea { min-height: 6rem; resize: vertical; font-family: var(--mono); }
+.field input[aria-invalid="true"], .field select[aria-invalid="true"] { border-color: var(--danger); }
+.password-row { position: relative; display: flex; align-items: center; }
+.password-row input { flex: 1 1 auto; min-width: 0; padding-inline-end: 38px; }
+.password-row .icon-btn { position: absolute; inset-inline-end: 6px; width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0; border: 0; background: transparent; color: var(--muted); }
+.check-row { display: flex; align-items: center; gap: 0.55rem; min-height: 2.5rem; font-size: 0.875rem; color: var(--text-2); }
+.check-row input[type="checkbox"] { width: 1.15rem; height: 1.15rem; accent-color: var(--primary-bg); flex: none; }
+.check-row label { cursor: pointer; }
+.form-error {
+  margin: 0;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.form-error[hidden] { display: none; }
+.form-grid { display: grid; gap: 0.9rem; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+fieldset.field { border: 0; padding: 0; margin: 0; }
+.auth-body {
+  min-height: 100vh;
+  min-height: var(--vvh, 100dvh);
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+}
+.auth-wrap { width: min(380px, 100%); }
+.login-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-md);
+  padding: clamp(18px, 5vw, 28px);
+}
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 0 0 6px;
+}
+.brand-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: #181c22;
+  color: #ffffff;
+  border: 1px solid light-dark(transparent, var(--border));
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  box-shadow: var(--shadow-sm);
+}
+.login-card h1 { font-size: 16px; font-weight: 600; margin: 10px 0 4px; }
+.login-card .lede { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+.login-card form { display: grid; gap: 14px; }
+.btn-auth { width: 100%; min-height: 42px; font-size: 14px; font-weight: 600; }
+.auth-foot { margin: 1rem 0 0; font-size: 0.8125rem; text-align: center; }
+.auth-tools { display: flex; justify-content: flex-end; margin-bottom: 0.6rem; }
+.app-body { min-height: 100vh; min-height: var(--vvh, 100dvh); }
+body:has(dialog[open]) { overflow: hidden; }
+.topbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 10px;
+  min-height: var(--topbar-h);
+  padding: 6px 14px;
+  background: var(--surface);
+  border-block-end: 1px solid var(--border);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 650;
+  font-size: 15px;
+  letter-spacing: -0.015em;
+  line-height: 1.15;
+  min-height: 36px;
+  flex-shrink: 0;
+}
+.brand-text { display: grid; gap: 1px; }
+.brand-sub { font-size: 11px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
+.crumb-wrap { position: relative; min-width: 0; flex: 0 1 auto; }
+.crumb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 4px 10px 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.crumb-pill.needs-db-highlight { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.crumb-pill-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.crumb-sep { color: var(--muted); font-weight: 400; }
+.crumb-db { font-weight: 600; color: var(--text); }
+.crumb-popover {
+  position: absolute;
+  inset-block-start: calc(100% + 6px);
+  inset-inline-start: 0;
+  z-index: 120;
+  width: min(320px, calc(100vw - 24px));
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: grid;
+  gap: 8px;
+}
+.crumb-popover[hidden] { display: none; }
+.crumb-section { display: grid; gap: 4px; }
+.crumb-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.crumb-list { display: grid; gap: 2px; max-height: 180px; overflow-y: auto; scrollbar-width: thin; }
+.crumb-row { display: flex; align-items: center; gap: 4px; }
+.crumb-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+}
+.crumb-item[aria-current="true"] { background: var(--accent-soft); font-weight: 600; }
+.crumb-item-sub { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+.crumb-footer { padding-top: 6px; border-top: 1px solid var(--border); display: flex; gap: 6px; }
+.mode-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--warning-border);
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.topbar-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; margin-inline-start: auto; position: relative; }
+.topbar-actions .btn, .topbar-actions .btn-primary { min-height: 36px; }
+.topbar-actions .btn-icon.btn-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.secondary-tools { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.tool-label { display: none; }
+.account-wrap { position: relative; }
+.menu {
+  position: absolute;
+  inset-block-start: calc(100% + 0.4rem);
+  inset-inline-end: 0;
+  z-index: 120;
+  min-width: 13rem;
+  padding: 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+.menu[hidden] { display: none; }
+.menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.55rem 0.65rem;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 0.9rem;
+  text-align: start;
+  cursor: pointer;
+}
+.shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  align-items: start;
+  min-height: calc(100vh - var(--topbar-h));
+  min-height: calc(var(--vvh, 100dvh) - var(--topbar-h));
+}
+.shell.sidebar-collapsed { grid-template-columns: 48px minmax(0, 1fr); }
+.shell.sidebar-collapsed .sidebar { padding: 0.75rem 6px; overflow: hidden; }
+.shell.sidebar-collapsed .sidebar-head { justify-content: center; }
+.shell.sidebar-collapsed .sidebar-head h2,
+.shell.sidebar-collapsed #reload-objects-btn,
+.shell.sidebar-collapsed .sidebar-search,
+.shell.sidebar-collapsed .sidebar-status,
+.shell.sidebar-collapsed .object-tree { display: none; }
+.sidebar-search { position: relative; margin: 0.55rem 0 0.65rem; }
+.sidebar-search .icon { position: absolute; inset-inline-start: 10px; inset-block-start: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+.sidebar-search input[type="search"] { width: 100%; padding-inline: 32px 34px; min-height: 34px; font-size: 13px; -webkit-appearance: none; appearance: none; }
+.sidebar-search input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.tree-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.tree-add-btn:hover { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+.sidebar {
+  position: sticky;
+  inset-block-start: var(--topbar-h);
+  height: calc(100vh - var(--topbar-h));
+  height: calc(var(--vvh, 100dvh) - var(--topbar-h));
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  overscroll-behavior: contain;
+  padding: 0.9rem 0.75rem 1.2rem;
+  background: var(--surface);
+  border-inline-end: 1px solid var(--border);
+  min-width: 0;
+}
+.sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
+.sidebar-head h2 { font-size: 0.95rem; margin: 0; margin-inline-end: auto; }
+.sidebar-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0.45rem 0 0.75rem;
+  padding-block-end: 0.65rem;
+  border-block-end: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
+.object-tree { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; padding-inline-end: 2px; }
+.tree-section { border-radius: var(--radius-sm); min-width: 0; }
+.tree-summary {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-sm);
+  user-select: none;
+}
+.tree-summary::before {
+  content: "▸";
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  display: inline-block;
+  width: 12px;
+  text-align: center;
+  transition: transform 0.14s ease;
+}
+.tree-section[open] > .tree-summary::before { transform: rotate(90deg); }
+.tree-summary .badge { margin-inline-start: auto; }
+.tree-summary::-webkit-details-marker { display: none; }
+.tree-summary:hover { background: var(--surface-hover); color: var(--text-2); }
+.tree-section ul { list-style: none; margin: 2px 0 6px; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
+.tree-section li { min-width: 0; }
+.tree-item .badge { flex: none; margin-inline-start: auto; max-width: 5.5rem; overflow: hidden; text-overflow: ellipsis; }
+.tree-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.tree-item > span:first-child {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  opacity: 0.72;
+}
+.tree-item[aria-current="true"] > span:first-child,
+.tree-item:hover > span:first-child { opacity: 1; color: var(--text); }
+.tree-item .tree-name { flex: 1 1 0%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--sans); font-size: 13px; font-weight: 500; text-align: start; }
+.tree-item[aria-current="true"] { background: var(--accent-soft); color: var(--text); font-weight: 600; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.45rem;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tree-empty { margin: 0; padding: 4px 8px 6px 26px; color: var(--muted); font-size: 12px; }
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  border: 0;
+  background: rgb(8 12 16 / 0.48);
+  cursor: pointer;
+}
+.scrim[hidden] { display: none; }
+.main { min-width: 0; width: 100%; padding: 1rem 1.25rem 2rem; }
+.conn-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  padding: 0.85rem 1rem;
+  margin-block-end: 0.9rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.conn-banner[hidden] { display: none; }
+.conn-banner p { margin: 0; flex: 1 1 16rem; }
+.workspace-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block-end: 12px;
+}
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.tabs::-webkit-scrollbar { display: none; }
+#view-tabs { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; }
+.tabs [role="tab"] {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.tabs [role="tab"][aria-selected="true"] {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 1.15rem;
+  min-width: 0;
+}
+.panel[hidden] { display: none; }
+.panel h2 { margin: 0 0 0.5rem; font-size: 1.15rem; overflow-wrap: anywhere; }
+.panel h3 { margin: 1.2rem 0 0.5rem; font-size: 0.95rem; }
+.empty-state {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  padding: 2rem 1.25rem;
+  text-align: center;
+  color: var(--muted);
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+}
+.empty-state h3 { margin: 0; color: var(--text); font-size: 1rem; }
+.empty-state p { margin: 0; max-width: 32rem; font-size: 0.875rem; }
+.empty-state-ico {
+  width: 44px; height: 44px; border-radius: 999px;
+  display: grid; place-items: center;
+  background: var(--surface-2); border: 1px solid var(--border);
+  color: var(--text-2); margin-bottom: 0.25rem;
+}
+dialog {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+  padding: 0;
+  overflow: hidden;
+  width: min(36rem, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  max-height: calc(var(--vvh, 100dvh) - 24px);
+}
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgba(9, 11, 15, 0.62); }
+dialog.dialog-drawer {
+  margin: 0 0 0 auto;
+  width: min(380px, 100vw);
+  height: 100vh;
+  height: var(--vvh, 100dvh);
+  max-height: 100vh;
+  max-height: var(--vvh, 100dvh);
+  border-radius: 0;
+  border-block: 0;
+  border-inline-end: 0;
+  border-inline-start: 1px solid var(--border);
+}
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-block-end: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.dialog-head h2, .dialog-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.dialog-body { padding: 16px 18px; overflow-y: auto; overscroll-behavior: contain; flex: 1 1 auto; min-height: 0; margin: 0; }
+.dialog-actions, .dialog-foot, .modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 18px;
+  background: var(--surface-2);
+  border-block-start: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.segmented button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.segmented button[aria-pressed="true"] {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+.segmented-full { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); width: 100%; }
+.table-crumb-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block-end: 10px;
+  font-size: 13px;
+}
+.table-crumb-link {
+  background: none;
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-weight: 500;
+  cursor: pointer;
+}
+.table-crumb-link:hover { background: var(--surface-2); color: var(--text); }
+.table-crumb-current { font-weight: 650; color: var(--text); }
+.table-nav-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block-end: 12px;
+}
+.table-quick-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.drawer-section { margin-block-end: 18px; }
+.drawer-section:last-child { margin-block-end: 0; }
+.drawer-section h3 {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.kv-list { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.kv-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  border-block-end: 1px solid var(--border);
+}
+.kv-row:last-child { border-block-end: 0; }
+.kv-key { color: var(--muted); flex-shrink: 0; }
+.kv-val { font-family: var(--mono); font-size: 12px; text-align: end; word-break: break-word; }
+.ext-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.ext-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.dot-ok { background: var(--ok); }
+.dot-err { background: var(--danger); }
+.disclosure {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin-block: 10px;
+}
+.disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.disclosure > summary::-webkit-details-marker { display: none; }
+.disclosure > summary::after { content: "+"; font-family: var(--mono); color: var(--muted); font-size: 14px; }
+.disclosure[open] > summary::after { content: "−"; }
+.disclosure[open] > summary { border-block-end: 1px solid var(--border); }
+.disclosure-body { padding: 12px 14px; }
+.browse-list { display: grid; gap: 0.3rem; margin-block-start: 0.4rem; }
+.browse-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.875rem;
+  text-align: start;
+  cursor: pointer;
+}
+.browse-item .browse-path { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.82rem; }
+.kv-table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+.kv-table th, .kv-table td { padding: 0.5rem 0.6rem; border-block-end: 1px solid var(--border); text-align: start; vertical-align: top; overflow-wrap: anywhere; }
+.kv-table th { color: var(--muted); font-weight: 600; width: 38%; }
+.kv-table td { font-variant-numeric: tabular-nums; }
+.table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.sql-summary-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text);
+}
+.sql-log-table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; }
+.sql-log-table th, .sql-log-table td {
+  padding: 0.45rem 0.65rem;
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  vertical-align: middle;
+}
+.sql-log-table tr:last-child td { border-block-end: 0; }
+.sql-log-table th {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+.sql-log-num { width: 2.25rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sql-log-stmt { max-width: 0; width: 100%; }
+.sql-log-code {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--text);
+}
+.sql-log-res { white-space: nowrap; }
+.sql-log-time { white-space: nowrap; text-align: end; color: var(--muted); font-variant-numeric: tabular-nums; }
+.sql-saved-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.75rem;
+}
+.sql-saved-grid > section { min-width: 0; }
+.sql-saved-grid h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+@media (max-width: 47.99rem) {
+  .sql-saved-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.sql-saved-list { display: grid; gap: 0.25rem; max-height: 180px; overflow-y: auto; }
+.sql-saved-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  min-width: 0;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.sql-saved-load {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  text-align: start;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sql-saved-ms {
+  flex: none;
+  font-size: 0.7rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sql-saved-act {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.5;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.sql-saved-empty {
+  margin: 0;
+  padding: 0.65rem 0.5rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  text-align: center;
+}
+.table-wrap-flush {
+  margin-inline: -1.15rem;
+  width: calc(100% + 2.3rem);
+  border: 0;
+  border-radius: 0;
+  border-block-start: 1px solid var(--border);
+}
+.noscript-banner {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-bottom: 1px solid var(--border);
+  padding: 0.65rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-align: center;
+}
+.toasts, .toast-stack {
+  position: fixed;
+  inset-block-start: auto !important;
+  inset-block-end: calc(14px + env(safe-area-inset-bottom, 0px)) !important;
+  inset-inline-start: auto !important;
+  inset-inline-end: 18px !important;
+  z-index: 300;
+  display: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 0 !important;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  max-width: min(360px, calc(100vw - 20px));
+  pointer-events: none;
+}
+.toasts.open, .toasts:popover-open, .toast-stack:popover-open { display: flex; }
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 20px));
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+  font-size: 13px;
+  pointer-events: auto;
+}
+.toast[data-kind="error"] { border-color: var(--danger-border); background: var(--danger-bg); }
+.toast[data-kind="error"] .toast-msg { color: var(--danger); font-weight: 600; }
+.dd-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: ddSpin 0.65s linear infinite;
+}
+@keyframes ddSpin { to { transform: rotate(360deg); } }
+.loading-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 0.65rem;
+}
+.mobile-only { display: none; }
+.desktop-only { display: inline-flex; }
+@media (hover: hover) {
+  .btn:hover:not(.btn-primary):not(.btn-danger):not(:disabled), .btn-ghost:hover, .icon-btn:hover { background: var(--surface-hover); }
+  .btn.btn-primary:hover, .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--primary-fg); }
+  .btn.btn-danger:hover, .btn-danger:hover { background: var(--danger-btn); border-color: var(--danger-btn); color: #ffffff; filter: brightness(1.08); }
+  .tree-item:hover { background: var(--surface-hover); }
+  .browse-item:hover { background: var(--surface-hover); }
+  .menu [role="menuitem"]:hover { background: var(--surface-hover); }
+  .sql-saved-row:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+  .sql-saved-row .sql-saved-act { opacity: 0; }
+  .sql-saved-row:hover .sql-saved-act,
+  .sql-saved-row:focus-within .sql-saved-act { opacity: 1; }
+  .sql-saved-act:hover { background: var(--surface-2); color: var(--text); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar { transition: transform 0.22s ease; }
+  dialog {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+    transition:
+      opacity 0.16s ease,
+      transform 0.18s cubic-bezier(0.16, 1, 0.3, 1),
+      overlay 0.18s allow-discrete,
+      display 0.18s allow-discrete;
+  }
+  dialog[open] {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  @starting-style {
+    dialog[open] {
+      opacity: 0;
+      transform: translateY(8px) scale(0.985);
+    }
+  }
+  dialog::backdrop {
+    background: rgba(9, 11, 15, 0);
+    transition:
+      background-color 0.18s ease,
+      overlay 0.18s allow-discrete,
+      display 0.18s allow-discrete;
+  }
+  dialog[open]::backdrop {
+    background: rgba(9, 11, 15, 0.62);
+  }
+  @starting-style {
+    dialog[open]::backdrop {
+      background: rgba(9, 11, 15, 0);
+    }
+  }
+  dialog.dialog-drawer { transform: translateX(24px); }
+  dialog.dialog-drawer[open] { transform: translateX(0); }
+  @starting-style {
+    dialog.dialog-drawer[open] {
+      opacity: 0;
+      transform: translateX(24px);
+    }
+  }
+  .toast { animation: toast-in 0.18s ease; }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(0.35rem); } to { opacity: 1; transform: none; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (max-width: 85rem) {
+  .opt-label { display: none; }
+}
+@media (max-width: 64rem) {
+  .crumb-pill { max-width: 15rem; }
+}
+@media (max-width: 47.99rem) {
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .sidebar {
+    position: fixed;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    z-index: 90;
+    width: min(20rem, 88vw);
+    height: 100vh;
+    height: var(--vvh, 100dvh);
+    border-inline-end: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    transform: translateX(-105%);
+  }
+  [dir="rtl"] .sidebar { transform: translateX(105%); }
+  .sidebar.open { transform: none; }
+  .mobile-only { display: inline-flex; }
+  .desktop-only { display: none; }
+  .main { padding: 0.75rem 0.7rem calc(1.4rem + env(safe-area-inset-bottom, 0px)); }
+  .table-wrap-flush { margin-inline: -1.15rem; width: calc(100% + 2.3rem); }
+  .two-col { grid-template-columns: 1fr; }
+  .brand-sub { display: none; }
+  .crumb-wrap { flex: 1 1 auto; min-width: 0; }
+  .crumb-pill { max-width: 100%; }
+  .mode-badge { display: none; }
+  .topbar { gap: 8px; padding: 6px 10px; }
+  .secondary-tools {
+    display: none;
+    position: absolute;
+    inset-block-start: calc(100% + 6px);
+    inset-inline-end: 0;
+    z-index: 130;
+    min-width: 220px;
+    padding: 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .secondary-tools.open { display: flex; }
+  .secondary-tools .btn-icon {
+    width: 100%;
+    height: auto;
+    min-height: 40px;
+    padding: 8px 10px;
+    justify-content: flex-start;
+    gap: 10px;
+    border: 0;
+    background: transparent;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .secondary-tools .btn-icon:hover { background: var(--surface-hover); }
+  .secondary-tools .tool-label { display: inline; }
+  .secondary-tools .account-wrap { display: none; }
+  .tabs { padding: 3px; gap: 2px; }
+  .tabs [role="tab"] { padding: 0 10px; font-size: 0.8125rem; }
+  dialog.sheet-mobile {
+    position: fixed;
+    inset-block-start: auto;
+    inset-block-end: 0;
+    inset-inline-start: 0;
+    inset-inline-end: 0;
+    width: 100%;
+    max-width: none;
+    margin: 0;
+    border-radius: 1rem 1rem 0 0;
+    border-block-end: 0;
+    max-height: 92vh;
+    max-height: calc(var(--vvh, 100dvh) * 0.92);
+    padding-bottom: 0;
+  }
+  dialog.sheet-mobile .modal-footer { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .toasts, .toast-stack { inset-inline-end: 0.6rem !important; inset-block-end: calc(0.6rem + env(safe-area-inset-bottom, 0px)) !important; }
+  .toast { max-width: calc(100vw - 1.2rem); }
+}
+@media (max-width: 47.99rem), (pointer: coarse) {
+  input[type="text"], input[type="password"], input[type="number"],
+  input[type="search"], input[type="url"], input[type="email"], select, textarea { font-size: 16px; }
+}
+@media (max-width: 24rem) {
+  .topbar-actions .btn .btn-label, .topbar-actions .btn-primary .btn-label { display: none; }
+  .topbar-actions .btn, .topbar-actions .btn-primary { padding-inline: 0.55rem; }
+}
+.grid-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
+.grid-toolbar-group { display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; }
+.grid-meta { font-size: 0.8125rem; color: var(--muted); font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-bottom: 0.5rem; }
+.sql-preview { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.35rem 0.6rem; overflow-x: auto; white-space: nowrap; max-width: 100%; }
+.filter-builder { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.75rem; margin-bottom: 0.75rem; display: grid; gap: 0.5rem; }
+.filter-builder[hidden] { display: none; }
+.filter-row { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(110px, 0.8fr) minmax(140px, 1.2fr) auto; gap: 0.5rem; align-items: center; }
+@media (max-width: 640px) { .filter-row { grid-template-columns: 1fr; } }
+.data-grid { width: 100%; border-collapse: collapse; font-size: 0.8125rem; }
+.data-grid thead th { position: sticky; top: 0; z-index: 2; background: var(--surface-2); border-bottom: 1px solid var(--border); padding: 0.45rem 0.6rem; text-align: start; font-weight: 600; white-space: nowrap; user-select: none; }
+.data-grid th.num-col, .data-grid td.num-col { text-align: end; font-variant-numeric: tabular-nums; }
+.data-grid tbody td { border-bottom: 1px solid var(--border); padding: 0.4rem 0.6rem; vertical-align: middle; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.data-grid tbody tr:hover { background: var(--surface-2); }
+.data-grid tbody tr.is-selected { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.sort-btn { background: none; border: 0; color: inherit; font: inherit; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.25rem; padding: 0; }
+.null-pill { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.72rem; padding: 0.08rem 0.35rem; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
+.blob-badge { display: inline-flex; align-items: center; gap: 0.3rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; padding: 0.1rem 0.4rem; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--border); cursor: pointer; }
+.fk-link { color: var(--accent); text-decoration: underline; cursor: pointer; background: none; border: 0; font: inherit; padding: 0; }
+.cell-editable { cursor: pointer; }
+.inline-editor { display: flex; align-items: center; gap: 0.35rem; min-width: 160px; }
+.inline-editor input[type="text"], .inline-editor select { width: 100%; min-width: 110px; padding: 0.2rem 0.4rem; font-size: 0.8125rem; }
+.bulk-bar {
+  position: sticky;
+  bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 0.55rem 0.85rem;
+  margin-top: 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+}
+.bulk-bar[hidden] { display: none; }
+.row-menu { position: fixed; z-index: 50; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.35rem; min-width: 170px; box-shadow: var(--shadow-lg); display: grid; gap: 0.2rem; }
+.row-menu[hidden] { display: none; }
+.row-menu button { display: flex; align-items: center; gap: 0.5rem; text-align: start; background: none; border: 0; padding: 0.45rem 0.65rem; border-radius: 4px; cursor: pointer; font-size: 0.8125rem; color: var(--text); width: 100%; }
+.row-menu button:hover { background: var(--surface-2); }
+.row-menu button .icon { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
+.row-menu button.danger { color: var(--danger); }
+.row-menu button.danger:hover { background: var(--danger-soft); }
+.menu-sep { border: 0; border-top: 1px solid var(--border); margin: 0.2rem 0; }
+.row-menu-btn { border-color: transparent; background: transparent; color: var(--muted); width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0; }
+.row-menu-btn:hover { background: var(--surface-2); color: var(--text); border-color: transparent; }
+.danger-hover:hover { color: var(--danger); border-color: var(--danger-border, var(--border)); background: var(--danger-soft); }
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.35rem 2rem 0.35rem 0.6rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  background-size: 12px 12px;
+  cursor: pointer;
+}
+select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.skeleton-row { height: 2rem; border-radius: 4px; background: var(--surface-2); margin-bottom: 0.4rem; opacity: 0.65; }
+.col-vis-menu { position: relative; display: inline-block; }
+.col-vis-pop { position: absolute; top: 100%; inset-inline-start: 0; inset-inline-end: auto; max-width: calc(100vw - 2rem); z-index: 20; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.5rem; min-width: 180px; max-height: 260px; overflow-y: auto; box-shadow: var(--shadow-md); display: grid; gap: 0.3rem; }
+.col-vis-pop[hidden] { display: none; }
+.row-form-grid { display: grid; gap: 0.75rem; max-height: 62vh; overflow-y: auto; padding-inline-end: 0.25rem; }
+.row-field { display: grid; gap: 0.25rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--border); }
+.row-field-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; font-size: 0.8125rem; }
+.row-field-controls { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.editor-container { position: relative; display: grid; grid-template-columns: 3.2rem 1fr; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.editor-gutter { background: var(--surface-2); color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8125rem; line-height: 1.5; padding: 0.6rem 0.5rem; text-align: end; user-select: none; overflow: hidden; white-space: pre; font-variant-numeric: tabular-nums; }
+.editor-textarea { border: 0; outline: none; resize: vertical; min-height: 180px; width: 100%; padding: 0.6rem 0.75rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8125rem; line-height: 1.5; background: transparent; color: var(--text); tab-size: 4; }
+.autocomplete-pop { position: absolute; z-index: 30; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-md); max-height: 180px; overflow-y: auto; min-width: 180px; display: grid; }
+.autocomplete-pop[hidden] { display: none; }
+.autocomplete-pop button { text-align: start; background: none; border: 0; padding: 0.35rem 0.6rem; cursor: pointer; font-family: ui-monospace, monospace; font-size: 0.8125rem; color: var(--text); }
+.autocomplete-pop button:hover, .autocomplete-pop button:focus-visible { background: var(--surface-2); }
+.progress-track { width: 100%; height: 10px; border-radius: 999px; background: var(--surface-2); overflow: hidden; border: 1px solid var(--border); }
+.progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.2s ease; }
+.plan-warn { background: var(--warning-bg); font-weight: 600; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.65rem; margin-bottom: 0.85rem; }
+.kpi-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.65rem 0.8rem; }
+.kpi-label { font-size: 0.75rem; color: var(--muted); }
+.kpi-value { font-size: 1.125rem; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 0.2rem; }
+.risk-badge { display: inline-block; font-size: 0.7rem; font-weight: 600; padding: 0.1rem 0.4rem; border-radius: 4px; background: var(--danger-soft); color: var(--danger); }
+.er-viewport { position: relative; width: 100%; height: 62vh; height: calc(var(--vvh, 100dvh) * 0.62); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); overflow: auto; }
+.er-svg { display: block; cursor: grab; min-width: 100%; min-height: 100%; }
+.er-svg:active { cursor: grabbing; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); padding: 14px 16px; }
+.btn-sm { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+.btn.btn-soft-danger, .btn-soft-danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+.btn.btn-active, .btn-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.toolbar-sep { width: 1px; height: 20px; background: var(--border); margin-inline: 2px; flex-shrink: 0; }
+.search-wrap { position: relative; display: flex; align-items: center; }
+.kbd-hint { position: absolute; inset-inline-end: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-2); pointer-events: none; }
+.toast[data-kind="error"] .toast-ico { color: var(--danger); }
+.toast-msg { flex: 1; min-width: 0; word-break: break-word; }
+.toast-x { flex-shrink: 0; width: 26px; height: 26px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); display: grid; place-items: center; cursor: pointer; }
+.ml-auto { margin-inline-start: auto; }
+.upload-zone {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 18px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.upload-zone:hover, .upload-zone.is-dragover { border-color: var(--accent); background: var(--surface-hover); }
+.upload-zone-ico {
+  width: 44px; height: 44px; border-radius: 999px;
+  display: grid; place-items: center;
+  background: var(--surface); border: 1px solid var(--border); color: var(--text);
+}
+.upload-zone-title { font-weight: 600; font-size: 14px; color: var(--text); }
+.upload-zone-sub { font-size: 12px; color: var(--muted); }
+.import-options { display: flex; flex-wrap: wrap; gap: 14px; margin-block: 14px; }
+.export-options { display: flex; flex-wrap: wrap; gap: 12px 18px; }
+.export-tables-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px; max-height: 180px; overflow-y: auto; margin-top: 8px; padding: 4px 2px; }
+.ops-form-grid { display: grid; gap: 12px; }
+.ops-form-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+.ops-form-row label { font-size: 13px; font-weight: 500; color: var(--text-2); }
+@media (max-width: 47.99rem) { .ops-form-row { grid-template-columns: 1fr; gap: 6px; } }
+#db-search-pattern { flex: 1 1 280px; max-width: 440px; }
+.inline-w-sm { width: 70px; }
+.inline-w-md { width: 110px; }
+[data-view-tab]:disabled, [data-open-view]:disabled, .topbar-actions button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.needs-db-highlight {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.overview-wrap { margin-block-start: 1rem; }
+.overview-name { display: inline-flex; align-items: center; gap: 8px; font-weight: 500; }
+.overview-ico {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border-radius: 6px;
+  color: light-dark(#4f46e5, #818cf8);
+  background: light-dark(rgba(79, 70, 229, 0.09), rgba(129, 140, 248, 0.14));
+  flex: none;
+}
+.overview-actions { display: inline-flex; align-items: center; gap: 6px; }
+.cell-inspect-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.cell-inspect-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-inspect-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.cell-inspect-btn:hover { color: var(--text); border-color: var(--border-strong); }
+.cell-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-block-end: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cell-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block-end: 0; }
+#cell-inspector-dialog .dialog-body { display: flex; flex-direction: column; gap: 10px; }
+.cell-editor-area {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 280px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.55;
+  resize: none;
+}
+.cell-editor-area.no-wrap { white-space: pre; overflow-x: auto; }
+CSS;
+        return $css;
+    }
+
+    private function renderAuthBody(string $state, string $selfUrl, string $csrfToken): string
+    {
+        $isSetup = $state === 'setup';
+        $heading = $isSetup ? 'Create Administrator Password' : 'Sign In to DataDock';
+        $lede = $isSetup
+            ? 'Choose an administrator password to protect this DataDock installation. You will use it on every visit.'
+            : 'Enter your administrator password to unlock DataDock. Database credentials are asked for separately after sign-in.';
+        $buttonLabel = $isSetup ? 'Initialize DataDock' : 'Unlock DataDock';
+        $actionName = $isSetup ? 'setup' : 'login';
+        $autocomplete = $isSetup ? 'new-password' : 'current-password';
+
+        $html = <<<'HTML'
+<a class="skip-link" href="#main">Skip to content</a>
+<main id="main" class="auth-wrap" tabindex="-1"><section class="login-card" aria-labelledby="auth-title">
+<div class="auth-tools"><button type="button" class="icon-btn" data-theme-toggle aria-label="Theme: Auto. Activate to change theme."><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sun"></use></svg></button></div>
+HTML;
+        $html .= '<div class="brand-mark">' . $this->getBrandBadgeHtml() . '<span>DataDock</span></div>'
+            . '<h1 id="auth-title">' . $this->esc($heading) . '</h1>'
+            . '<p class="lede">' . $this->esc($lede) . '</p>'
+            . '<p class="form-error" id="auth-error" role="alert" hidden></p>'
+            . '<form id="auth-form" method="post" action="' . $this->esc($selfUrl) . '">'
+            . '<input type="hidden" name="action" value="' . $this->esc($actionName) . '">'
+            . '<input type="hidden" name="csrf_token" value="' . $this->esc($csrfToken) . '">'
+            . '<input type="text" name="username" autocomplete="username" value="datadock-admin" class="sr-only" tabindex="-1" aria-hidden="true">'
+            . '<div class="field"><label for="dd-pw">'
+            . ($isSetup ? 'Administrator password' : 'Password') . '</label>'
+            . '<div class="password-row"><input id="dd-pw" type="password" name="password" minlength="8" required autocomplete="'
+            . $this->esc($autocomplete) . '" aria-describedby="auth-error">'
+            . '<button type="button" class="icon-btn" data-password-toggle data-target="dd-pw" aria-label="Show password" aria-pressed="false">'
+            . '<span data-pw-state="hidden">' . $this->icon('i-eye') . '</span>'
+            . '<span data-pw-state="shown" hidden>' . $this->icon('i-eye-off') . '</span>'
+            . '</button></div>'
+            . ($isSetup ? '<p class="hint">At least 8 characters.</p>' : '')
+            . '</div>';
+        if ($isSetup) {
+            $html .= '<div class="field"><label for="dd-pw2">Confirm password</label>'
+                . '<div class="password-row"><input id="dd-pw2" type="password" name="confirm" minlength="8" required autocomplete="new-password">'
+                . '<button type="button" class="icon-btn" data-password-toggle data-target="dd-pw2" aria-label="Show password" aria-pressed="false">'
+                . '<span data-pw-state="hidden">' . $this->icon('i-eye') . '</span>'
+                . '<span data-pw-state="shown" hidden>' . $this->icon('i-eye-off') . '</span>'
+                . '</button></div></div>';
+        } else {
+            $html .= '<div class="check-row"><input id="dd-remember" type="checkbox" name="remember_me" value="1">'
+                . '<label for="dd-remember">Remember me on this device</label></div>';
+        }
+        $html .= '<button type="submit" class="btn btn-primary btn-auth" id="auth-submit">' . $this->esc($buttonLabel) . '</button>'
+            . '</form>'
+            . '<p class="auth-foot muted">Database passwords are never stored in your browser.</p>'
+            . '</section></main>';
+        return $html;
+    }
+
+    private function renderWorkspaceBody(string $selfUrl, string $csrfToken): string
+    {
+        $appAuthEnabled = $this->config->isAppAuthEnabled();
+        $sqliteEnabled = $this->config->isSqliteEnabled();
+        $connections = $this->vault->listConnections();
+        $activeId = (string) ($_SESSION['dd_active_connection'] ?? '');
+        if ($activeId === '' || !isset($connections[$activeId])) {
+            $activeId = '';
+            foreach ($connections as $candidateId => $candidateProfile) {
+                $activeId = (string) $candidateId;
+                break;
+            }
+            if ($activeId !== '') {
+                $_SESSION['dd_active_connection'] = $activeId;
+            }
+        }
+        $activeProfile = $activeId !== '' && isset($connections[$activeId]) && is_array($connections[$activeId])
+            ? $connections[$activeId]
+            : [];
+        $activeLabel = $this->profileDisplayLabel($activeProfile, $activeId);
+        $selfEsc = $this->esc($selfUrl);
+        $csrfEsc = $this->esc($csrfToken);
+
+        $lockedDb = $this->getLockedDb();
+        $lockAttr = $lockedDb !== '' ? ' hidden' : '';
+        $activeDbName = $lockedDb !== '' ? $lockedDb : (string) ($activeProfile['database'] ?? '');
+        $crumbText = $activeId === ''
+            ? 'Not connected'
+            : ($activeLabel . ($activeDbName !== '' ? ' / ' . $activeDbName : ' / Select database'));
+
+        $connectionsHtml = '';
+        if ($connections === []) {
+            $connectionsHtml = '<p class="muted" style="margin:4px;font-size:12px;">No active connections.</p>';
+        } else {
+            foreach ($connections as $connectionId => $profile) {
+                $profileArray = is_array($profile) ? $profile : [];
+                $cidStr = (string) $connectionId;
+                $cLabel = $this->profileDisplayLabel($profileArray, $cidStr);
+                $cEngine = (string) ($profileArray['engine'] ?? '');
+                $isCurrent = $cidStr === $activeId ? 'true' : 'false';
+                $connectionsHtml .= '<div class="crumb-row">'
+                    . '<button type="button" class="crumb-item" data-crumb-conn="' . $this->esc($cidStr) . '" aria-current="' . $isCurrent . '">'
+                    . '<span style="display:inline-flex;align-items:center;gap:6px;">' . $this->icon('i-database') . '<span>' . $this->esc($cLabel) . '</span></span>'
+                    . '<span class="crumb-item-sub">' . $this->esc($cEngine) . '</span>'
+                    . '</button>';
+                if ($lockedDb === '') {
+                    $connectionsHtml .= '<button type="button" class="btn btn-icon danger-hover" data-crumb-disconnect="' . $this->esc($cidStr) . '" title="Disconnect ' . $this->esc($cLabel) . '" aria-label="Disconnect ' . $this->esc($cLabel) . '">'
+                        . $this->icon('i-logout') . '</button>';
+                }
+                $connectionsHtml .= '</div>';
+            }
+        }
+
+        $html = '<a class="skip-link" href="#main">Skip to content</a>';
+        $html .= <<<'HTML'
+<header class="topbar">
+<button type="button" class="btn btn-icon mobile-only" id="sidebar-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-menu"></use></svg></button>
+HTML;
+        $html .= '<a class="brand" href="' . $selfEsc . '" aria-label="DataDock home">' . $this->getBrandBadgeHtml()
+            . '<span class="brand-text"><span>DataDock</span><span class="brand-sub">Database workspace</span></span></a>'
+            . '<div class="crumb-wrap" id="crumb-wrap">'
+            . '<button type="button" class="crumb-pill" id="crumb-switcher-btn" aria-haspopup="true" aria-expanded="false" aria-controls="crumb-popover">'
+            . '<span class="crumb-pill-text" id="crumb-pill-text">' . $this->esc($crumbText) . '</span>'
+            . $this->icon('i-chevron-down')
+            . '</button>'
+            . '<div class="crumb-popover" id="crumb-popover" data-active-conn="' . $this->esc($activeId) . '" data-current-database="' . $this->esc($activeDbName) . '" data-locked-db="' . $this->esc($lockedDb) . '" hidden>'
+            . '<div class="crumb-section"' . $lockAttr . '>'
+            . '<div class="crumb-section-head"><span>Connections</span></div>'
+            . '<div class="crumb-list" id="crumb-conn-list">' . $connectionsHtml . '</div>'
+            . '</div>'
+            . '<div class="crumb-section" id="crumb-db-section"' . ($activeId === '' ? ' hidden' : '') . '>'
+            . '<div class="crumb-section-head"><span>Database</span>'
+            . '<div class="crumb-section-actions" style="display:flex;gap:4px;"' . $lockAttr . '>'
+            . '<button type="button" class="btn btn-icon btn-sm" id="crumb-new-db-btn" title="New Database" aria-label="New Database">' . $this->icon('i-plus') . '</button>'
+            . '<button type="button" class="btn btn-icon btn-sm danger-hover" id="crumb-drop-db-btn" title="Drop Active Database" aria-label="Drop Active Database">' . $this->icon('i-trash') . '</button>'
+            . '</div></div>'
+            . '<input type="search" id="crumb-db-filter" placeholder="Filter databases…" aria-label="Filter databases" hidden>'
+            . '<div class="crumb-list" id="crumb-db-list"></div>'
+            . '</div>'
+            . '<div class="crumb-footer"' . $lockAttr . '>'
+            . '<button type="button" class="btn btn-primary btn-sm" id="new-connection-btn" style="width:100%;">' . $this->icon('i-plus') . '<span>New Connection</span></button>'
+            . '</div>'
+            . '</div>'
+            . '</div>';
+
+        if (!$appAuthEnabled) {
+            $html .= '<span class="mode-badge">Trusted Proxy Mode (DATADOCK_APP_AUTH=0)</span>';
+        }
+        if ($lockedDb !== '') {
+            $html .= '<span class="badge" id="locked-db-badge">Scoped to ' . $this->esc($lockedDb) . '</span>';
+        }
+
+        $html .= '<nav class="topbar-actions" aria-label="Primary">'
+            . '<div class="secondary-tools" id="secondary-tools">'
+            . '<button type="button" class="btn btn-icon" id="topbar-sql-btn" title="SQL Console (Ctrl+` / Alt+Q)" aria-label="SQL Console">' . $this->icon('i-terminal') . '<span class="tool-label">SQL Console</span></button>'
+            . '<button type="button" class="btn btn-icon" id="topbar-monitor-btn" title="Server Monitor" aria-label="Server Monitor"' . $lockAttr . '>' . $this->icon('i-monitor') . '<span class="tool-label">Server Monitor</span></button>'
+            . '<button type="button" class="btn btn-icon" id="topbar-privileges-btn" title="Users &amp; Privileges" aria-label="Users &amp; Privileges"' . $lockAttr . '>' . $this->icon('i-key') . '<span class="tool-label">Privileges</span></button>'
+            . '<button type="button" class="btn btn-icon" id="runtime-btn" title="Server &amp; PHP Environment" aria-label="Server &amp; PHP Environment">' . $this->icon('i-server') . '<span class="tool-label">Environment</span></button>'
+            . '<button type="button" class="btn btn-icon" data-theme-toggle title="Toggle theme" aria-label="Switch to dark theme">' . $this->icon('i-moon') . '<span class="tool-label">Toggle Theme</span></button>';
+
+        if ($appAuthEnabled) {
+            $html .= '<div class="account-wrap">'
+                . '<button type="button" class="btn btn-icon" id="account-btn" aria-label="Account menu" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">'
+                . $this->icon('i-shield') . '</button>'
+                . '<div class="menu" id="account-menu" role="menu" aria-label="Account" hidden>'
+                . '<button type="button" role="menuitem" id="account-change-password">' . $this->icon('i-key') . '<span>Change Password</span></button>'
+                . '<button type="button" role="menuitem" id="account-sign-out">' . $this->icon('i-logout') . '<span>Sign Out</span></button>'
+                . '</div></div>'
+                . '<button type="button" class="btn btn-icon mobile-only" id="mobile-change-password" aria-label="Change Password">' . $this->icon('i-key') . '<span class="tool-label">Change Password</span></button>'
+                . '<button type="button" class="btn btn-icon mobile-only" id="mobile-sign-out" aria-label="Sign Out">' . $this->icon('i-logout') . '<span class="tool-label">Sign Out</span></button>';
+        }
+        $html .= '</div>'
+            . '<button type="button" class="btn btn-icon mobile-only" id="btn-more" aria-label="More tools" aria-haspopup="true" aria-expanded="false" aria-controls="secondary-tools">' . $this->icon('i-more') . '</button>'
+            . '</nav></header>';
+
+        $html .= '<div class="shell" id="shell">'
+            . '<aside class="sidebar" id="sidebar" aria-label="Database objects">'
+            . '<div class="sidebar-head"><h2>Objects</h2>'
+            . '<button type="button" class="btn btn-icon" id="reload-objects-btn" title="Refresh objects" aria-label="Refresh objects">' . $this->icon('i-refresh') . '</button>'
+            . '<button type="button" class="btn btn-icon desktop-only" id="sidebar-collapse" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="sidebar">'
+            . $this->icon('i-panel') . '</button>'
+            . '<button type="button" class="btn btn-icon mobile-only" id="sidebar-close" aria-label="Close navigation" aria-expanded="true" aria-controls="sidebar">'
+            . $this->icon('i-x') . '</button>'
+            . '</div>'
+            . '<div class="sidebar-search search-wrap">' . $this->icon('i-search')
+            . '<label class="sr-only" for="quick-filter">Filter objects</label>'
+            . '<input id="quick-filter" type="search" placeholder="Filter objects…" autocomplete="off" aria-controls="object-tree">'
+            . '<kbd class="kbd-hint" aria-hidden="true">/</kbd>'
+            . '</div>'
+            . '<p class="sidebar-status" id="conn-summary" role="status">'
+            . $this->esc($activeId !== '' ? $activeLabel : 'No active connection.')
+            . '</p>'
+            . '<div id="sidebar-loading" class="loading-banner" hidden><span class="dd-spinner" aria-hidden="true"></span><span>Loading objects…</span></div>'
+            . '<div class="object-tree" id="object-tree">';
+        foreach (['tables' => 'Tables', 'views' => 'Views', 'routines' => 'Routines', 'triggers' => 'Triggers', 'events' => 'Events'] as $kind => $kindLabel) {
+            $openAttr = $kind === 'tables' ? ' open' : '';
+            $addBtn = $kind === 'tables'
+                ? '<button type="button" class="tree-add-btn" id="sidebar-new-table-btn" title="Create Table" aria-label="Create Table">' . $this->icon('i-plus') . '</button>'
+                : '';
+            $html .= '<details class="tree-section" data-tree-kind="' . $this->esc($kind) . '"' . $openAttr . '>'
+                . '<summary class="tree-summary" id="tree-title-' . $this->esc($kind) . '">' . $this->esc($kindLabel) . ' ' . $addBtn . '<span class="badge tabular" data-tree-count="0">0</span></summary>'
+                . '<ul data-tree-list="' . $this->esc($kind) . '"></ul>'
+                . '<p class="tree-empty" data-tree-empty>None</p>'
+                . '</details>';
+        }
+        $html .= '</div>'
+            . '</aside>'
+            . '<button type="button" class="scrim" id="sidebar-scrim" aria-label="Close navigation" hidden></button>'
+            . '<main class="main" id="main" tabindex="-1">'
+            . '<h1 class="sr-only">DataDock Ready</h1>';
+
+        $dbContextTabs = [
+            ['browse', 'Tables'],
+            ['sql', 'SQL'],
+            ['search', 'Search'],
+            ['import', 'Import'],
+            ['export', 'Export'],
+            ['schema', 'Schema'],
+        ];
+        $tableContextTabs = [
+            ['browse', 'Data'],
+            ['structure', 'Structure'],
+            ['operations', 'Operations'],
+        ];
+        $allPanelIds = [
+            ['browse', 'Tables'],
+            ['structure', 'Structure'],
+            ['sql', 'SQL'],
+            ['search', 'Search'],
+            ['insert', 'Insert'],
+            ['import', 'Import'],
+            ['export', 'Export'],
+            ['operations', 'Operations'],
+            ['schema', 'Schema'],
+            ['monitor', 'Monitor'],
+            ['privileges', 'Privileges'],
+        ];
+
+        $html .= '<div class="workspace-nav" id="view-tabs">'
+            . '<div class="tabs" role="tablist" aria-label="Database views" id="db-nav-bar">';
+        $firstTab = true;
+        foreach ($dbContextTabs as $tab) {
+            $tabId = $tab[0];
+            $tabLabel = $tab[1];
+            $selected = $firstTab ? 'true' : 'false';
+            $tabIndex = $firstTab ? '0' : '-1';
+            $html .= '<button type="button" role="tab" id="tab-' . $this->esc($tabId) . '" aria-controls="panel-' . $this->esc($tabId)
+                . '" aria-selected="' . $selected . '" tabindex="' . $tabIndex . '" data-view-tab="' . $this->esc($tabId) . '">' . $this->esc($tabLabel) . '</button>';
+            $firstTab = false;
+        }
+        $html .= '</div><button type="button" class="btn btn-sm" id="db-nav-back-chip" hidden></button></div>';
+
+        $html .= '<div class="table-nav-row" id="table-nav-bar" hidden>'
+            . '<div class="table-crumb-bar">'
+            . '<button type="button" class="table-crumb-link" id="table-crumb-db" title="Back to Tables overview"></button>'
+            . '<span class="crumb-sep" aria-hidden="true">/</span>'
+            . '<span class="table-crumb-current" id="table-crumb-name"></span>'
+            . '</div>'
+            . '<div class="tabs" role="tablist" aria-label="Table views">';
+        foreach ($tableContextTabs as $idx => $tab) {
+            $tabId = $tab[0];
+            $tabLabel = $tab[1];
+            $selected = $idx === 0 ? 'true' : 'false';
+            $tabIndex = $idx === 0 ? '0' : '-1';
+            $html .= '<button type="button" role="tab" id="ttab-' . $this->esc($tabId) . '" aria-controls="panel-' . $this->esc($tabId)
+                . '" aria-selected="' . $selected . '" tabindex="' . $tabIndex . '" data-table-tab="' . $this->esc($tabId) . '">' . $this->esc($tabLabel) . '</button>';
+        }
+        $html .= '</div>'
+            . '<div class="table-quick-actions">'
+            . '<button type="button" class="btn btn-sm" id="table-quick-sql">Query Table</button>'
+            . '<button type="button" class="btn btn-sm" id="table-quick-export">' . $this->icon('i-download') . '<span>Export Table</span></button>'
+            . '</div>'
+            . '</div>'
+            . '<div class="table-nav-row" id="server-nav-bar" hidden>'
+            . '<button type="button" class="btn btn-sm" id="server-back-btn">&larr; Back</button>'
+            . '</div>';
+
+        $firstPanel = true;
+        foreach ($allPanelIds as $tab) {
+            $tabId = $tab[0];
+            $tabLabel = $tab[1];
+            $hiddenAttr = $firstPanel ? '' : ' hidden';
+            $html .= '<section class="panel" role="tabpanel" id="panel-' . $this->esc($tabId) . '" aria-labelledby="tab-' . $this->esc($tabId)
+                . '" tabindex="0" data-view-panel="' . $this->esc($tabId) . '"' . $hiddenAttr . '>';
+            if ($tabId === 'browse') {
+                $html .= '<div id="browse-overview-wrap"' . ($activeId === '' ? ' hidden' : '') . '>'
+                    . '<div class="grid-toolbar" id="browse-overview-toolbar">'
+                    . '<h2 id="browse-title" style="margin:0;">Tables</h2>'
+                    . '<div class="grid-toolbar-group ml-auto">'
+                    . '<button type="button" class="btn btn-primary btn-sm" id="overview-new-table-btn">' . $this->icon('i-plus') . '<span>New Table</span></button>'
+                    . '</div></div>'
+                    . '<p class="muted" id="browse-detail" style="margin:0 0 0.75rem;">'
+                    . $this->esc($activeId !== '' ? 'Connected as ' . $activeLabel . '. Select a table to browse rows.' : 'No active connection. Use “Connect to a database” to load objects.')
+                    . '</p>'
+                    . '<div class="table-wrap table-wrap-flush overview-wrap" id="browse-overview" hidden>'
+                    . '<table class="data-grid"><thead><tr>'
+                    . '<th><input type="checkbox" id="overview-select-all" aria-label="Select all tables"></th>'
+                    . '<th>Table</th><th class="num-col">Rows</th><th class="num-col">Size</th><th>Engine</th><th>Collation</th><th>Actions</th>'
+                    . '</tr></thead>'
+                    . '<tbody id="browse-overview-body"></tbody></table>'
+                    . '</div>'
+                    . '<div class="bulk-bar" id="overview-bulk-bar" hidden>'
+                    . '<span id="overview-bulk-count" style="font-weight:600;font-variant-numeric:tabular-nums;">0 selected</span>'
+                    . '<button type="button" class="btn btn-sm btn-ghost" id="overview-bulk-clear" aria-label="Clear table selection">&times;</button>'
+                    . '<div class="grid-toolbar-group">'
+                    . '<button type="button" class="btn btn-sm" data-overview-bulk="analyze">Analyze</button>'
+                    . '<button type="button" class="btn btn-sm" data-overview-bulk="optimize">Optimize</button>'
+                    . '<button type="button" class="btn btn-sm" data-overview-bulk="export">Export</button>'
+                    . '<button type="button" class="btn btn-sm btn-soft-danger" data-overview-bulk="truncate">Truncate</button>'
+                    . '<button type="button" class="btn btn-sm btn-danger" data-overview-bulk="drop">Drop</button>'
+                    . '</div></div>'
+                    . '</div>'
+                    . '<div id="browse-workspace" hidden>'
+                    . '<div class="grid-toolbar">'
+                    . '<div class="grid-toolbar-group">'
+                    . '<button type="button" class="btn btn-primary" id="grid-insert-btn">+ Insert Row</button>'
+                    . '<button type="button" class="btn" id="grid-filter-toggle" aria-expanded="false" aria-controls="grid-filter-builder">Filters</button>'
+                    . '<div class="col-vis-menu"><button type="button" class="btn" id="grid-colvis-btn" aria-expanded="false">Columns</button><div class="col-vis-pop" id="grid-colvis-pop" hidden></div></div>'
+                    . '<button type="button" class="btn" id="grid-refresh-btn">Refresh</button>'
+                    . '</div>'
+                    . '<div class="grid-toolbar-group" style="margin-inline-start:auto;">'
+                    . '<div class="segmented" id="grid-top-pagination" role="group" aria-label="Page navigation">'
+                    . '<button type="button" id="grid-top-prev-btn" aria-label="Previous page">' . $this->icon('i-chevron-left') . '</button>'
+                    . '<span id="grid-top-page-label" style="display:inline-flex;align-items:center;padding:0 0.5rem;font-size:0.8125rem;font-variant-numeric:tabular-nums;">1 / 1</span>'
+                    . '<button type="button" id="grid-top-next-btn" aria-label="Next page">' . $this->icon('i-chevron-right') . '</button>'
+                    . '</div>'
+                    . '<label for="grid-limit-select" class="sr-only">Rows per page</label>'
+                    . '<select id="grid-limit-select" aria-label="Rows per page">'
+                    . '<option value="25">25 rows</option><option value="50" selected>50 rows</option><option value="100">100 rows</option><option value="250">250 rows</option><option value="500">500 rows</option>'
+                    . '</select>'
+                    . '</div>'
+                    . '</div>'
+                    . '<div class="filter-builder" id="grid-filter-builder" hidden>'
+                    . '<div id="grid-filter-rows"></div>'
+                    . '<div class="grid-toolbar-group">'
+                    . '<button type="button" class="btn" id="grid-add-filter-btn">+ Add condition</button>'
+                    . '<button type="button" class="btn btn-primary" id="grid-apply-filter-btn">Apply</button>'
+                    . '<button type="button" class="btn" id="grid-clear-filter-btn">Clear</button>'
+                    . '</div>'
+                    . '</div>'
+                    . '<div class="grid-meta" id="grid-meta" hidden>'
+                    . '<span id="grid-count-label"></span>'
+                    . '<span id="grid-timing-label"></span>'
+                    . '<code class="sql-preview" id="grid-sql-preview"></code>'
+                    . '</div>'
+                    . '<div id="browse-loading" hidden>'
+                    . '<div class="loading-banner"><span class="dd-spinner" aria-hidden="true"></span><span>Loading table rows…</span></div>'
+                    . '<div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div>'
+                    . '</div>'
+                    . '<div class="empty-state" id="browse-error" hidden><h3>Failed to load rows</h3><p id="browse-error-msg"></p><button type="button" class="btn btn-primary" id="browse-retry-btn">Retry</button></div>'
+                    . '<div class="empty-state" id="browse-filtered-empty" hidden><h3>No matching rows</h3><p>No rows match the active filters.</p><button type="button" class="btn" id="browse-clear-filters-btn">Clear filters</button></div>'
+                    . '<div class="table-wrap table-wrap-flush" id="browse-table-wrap" hidden>'
+                    . '<table class="data-grid" id="browse-grid"><thead><tr id="browse-grid-head"></tr></thead><tbody id="browse-grid-body"></tbody></table>'
+                    . '</div>'
+                    . '<div class="bulk-bar" id="grid-bulk-bar" hidden>'
+                    . '<span id="grid-bulk-count" style="font-weight:600;font-variant-numeric:tabular-nums;">0 selected</span>'
+                    . '<button type="button" class="btn btn-sm btn-ghost" id="grid-bulk-clear" aria-label="Clear row selection">&times;</button>'
+                    . '<div class="grid-toolbar-group">'
+                    . '<button type="button" class="btn" id="bulk-edit-btn">Edit</button>'
+                    . '<button type="button" class="btn" id="bulk-clone-btn">Clone</button>'
+                    . '<button type="button" class="btn" id="bulk-export-btn">Export Selected</button>'
+                    . '<button type="button" class="btn btn-danger" id="bulk-delete-btn">Delete</button>'
+                    . '</div>'
+                    . '</div>'
+                    . '</div>'
+                    . '<div class="empty-state" id="browse-empty"' . ($activeId !== '' ? ' hidden' : '') . '>'
+                    . '<div class="empty-state-ico">' . $this->icon('i-database') . '</div>'
+                    . '<h3>No database connected</h3>'
+                    . '<p>Connect with MySQL / MariaDB, PostgreSQL, or SQLite to browse tables, run SQL, and inspect schemas. Saved presets never include passwords.</p>'
+                    . '<button type="button" class="btn btn-primary" id="banner-connect-btn">' . $this->icon('i-plus') . '<span>Connect to a database</span></button>'
+                    . '</div>';
+            } elseif ($tabId === 'structure') {
+                $html .= '<div class="grid-toolbar"><h2 id="struct-title">Structure Designer</h2>'
+                    . '<div class="grid-toolbar-group" style="margin-inline-start:auto;">'
+                    . '<button type="button" class="btn btn-primary" id="struct-new-table-btn">+ Create Table</button>'
+                    . '<button type="button" class="btn btn-primary" id="struct-existing-add-col-btn" hidden>+ Add Column</button>'
+                    . '<button type="button" class="btn" id="struct-existing-save-btn" hidden>Save Changes</button>'
+                    . '<button type="button" class="btn" id="struct-refresh-btn">Reload</button>'
+                    . '</div></div>'
+                    . '<div id="struct-loading" class="loading-banner" hidden><span class="dd-spinner" aria-hidden="true"></span><span>Loading table structure…</span></div>'
+                    . '<div id="struct-warning" class="alert" hidden style="margin-bottom:0.75rem;padding:0.6rem 0.85rem;border:1px solid var(--accent);border-radius:var(--radius);background:var(--surface-2);font-size:0.8125rem;"></div>'
+                    . '<div id="struct-create-bar" class="grid-toolbar" hidden>'
+                    . '<input type="text" id="struct-table-name" placeholder="New table name" aria-label="New table name">'
+                    . '<label id="struct-strict-wrap" class="check-pill" hidden><input type="checkbox" id="struct-strict-cb"> SQLite STRICT</label>'
+                    . '<button type="button" class="btn" id="struct-add-col-btn">+ Column</button>'
+                    . '<button type="button" class="btn" id="struct-preview-ddl-btn">Preview DDL</button>'
+                    . '<button type="button" class="btn btn-primary" id="struct-save-table-btn">Create Table</button>'
+                    . '</div>'
+                    . '<div class="table-wrap" id="struct-cols-wrap" hidden>'
+                    . '<table class="data-grid" id="struct-cols-table"><thead><tr>'
+                    . '<th>Name</th><th>Type</th><th>Length</th><th>Nullable</th><th>PK</th><th>AI</th><th>Default</th><th>Options</th><th>Actions</th>'
+                    . '</tr></thead><tbody id="struct-cols-body"></tbody></table></div>'
+                    . '<div id="struct-subpanels" hidden style="display:grid;gap:0.5rem;margin-top:1rem;">'
+                    . '<details class="disclosure" open><summary>Indexes</summary><div class="disclosure-body"><div class="grid-toolbar">'
+                    . '<input type="text" id="idx-name" placeholder="Index name (optional)" aria-label="Index name">'
+                    . '<select id="idx-type" aria-label="Index type"><option value="INDEX">INDEX</option><option value="UNIQUE">UNIQUE</option><option value="PRIMARY">PRIMARY</option><option value="FULLTEXT">FULLTEXT</option><option value="SPATIAL">SPATIAL</option></select>'
+                    . '<input type="text" id="idx-cols" placeholder="col1, col2" aria-label="Index columns">'
+                    . '<button type="button" class="btn btn-primary" id="idx-create-btn">+ Add Index</button></div>'
+                    . '<div class="table-wrap"><table class="data-grid"><thead><tr><th>Name</th><th>Type</th><th>Columns</th><th>Action</th></tr></thead><tbody id="struct-idx-body"></tbody></table></div></div></details>'
+                    . '<details class="disclosure"><summary>Foreign Keys</summary><div class="disclosure-body"><div class="grid-toolbar">'
+                    . '<input type="text" id="fk-col" placeholder="Column" aria-label="FK column">'
+                    . '<input type="text" id="fk-ref-table" placeholder="Ref table" aria-label="Referenced table">'
+                    . '<input type="text" id="fk-ref-col" placeholder="Ref column" aria-label="Referenced column">'
+                    . '<select id="fk-on-del" aria-label="ON DELETE"><option value="RESTRICT">ON DELETE RESTRICT</option><option value="CASCADE">CASCADE</option><option value="SET NULL">SET NULL</option><option value="NO ACTION">NO ACTION</option></select>'
+                    . '<select id="fk-on-upd" aria-label="ON UPDATE"><option value="RESTRICT">ON UPDATE RESTRICT</option><option value="CASCADE">CASCADE</option><option value="SET NULL">SET NULL</option><option value="NO ACTION">NO ACTION</option></select>'
+                    . '<button type="button" class="btn btn-primary" id="fk-create-btn">+ Add FK</button></div>'
+                    . '<div class="table-wrap"><table class="data-grid"><thead><tr><th>Name</th><th>Column</th><th>References</th><th>Rules</th><th>Action</th></tr></thead><tbody id="struct-fk-body"></tbody></table></div></div></details>'
+                    . '<details class="disclosure"><summary>DDL Preview</summary><div class="disclosure-body"><pre id="struct-ddl-pre" class="sql-preview" style="white-space:pre-wrap;padding:0.75rem;"></pre></div></details>'
+                    . '</div>';
+            } elseif ($tabId === 'search') {
+                $html .= '<h2>Database-Wide Search</h2>'
+                    . '<form id="db-search-form" class="grid-toolbar">'
+                    . '<input type="text" id="db-search-pattern" placeholder="Search pattern across tables..." aria-label="Search pattern" required>'
+                    . '<select id="db-search-mode" aria-label="Search mode"><option value="text">Text (LIKE %...%)</option><option value="numeric">Exact / Numeric (=)</option><option value="regex">Regex (REGEXP)</option></select>'
+                    . '<button type="submit" class="btn btn-primary">Search</button>'
+                    . '</form>'
+                    . '<div id="db-search-results" class="table-wrap" hidden>'
+                    . '<table class="data-grid"><thead><tr><th>Table</th><th class="num-col">Matches</th><th>Columns</th><th>Action</th></tr></thead><tbody id="db-search-tbody"></tbody></table>'
+                    . '</div>'
+                    . '<div id="db-search-empty" class="empty-state"><h3>Search across schema</h3><p>Enter a pattern to scan all tables and jump directly into matching rows.</p></div>';
+            } elseif ($tabId === 'operations') {
+                $html .= '<div id="ops-table-scope" hidden>'
+                    . '<div class="grid-toolbar"><h2 id="ops-table-title">Table Operations</h2></div>'
+                    . '<div style="display:grid;gap:0.85rem;">'
+                    . '<div class="card"><h3>Maintenance</h3><div class="grid-toolbar" style="margin-bottom:0;" id="ops-single-maint">'
+                    . '<button type="button" class="btn btn-sm" data-table-op-single="analyze">Analyze</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op-single="check">Check</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op-single="optimize" data-ops-mysql>Optimize</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op-single="repair" data-ops-mysql>Repair</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op-single="vacuum" data-ops-vac hidden>Vacuum</button>'
+                    . '</div></div>'
+                    . '<div class="card"><h3>Rename &amp; Copy Table</h3>'
+                    . '<div style="display:grid;gap:0.65rem;">'
+                    . '<div class="grid-toolbar" style="margin-bottom:0;">'
+                    . '<input type="text" id="ops-single-rename-input" placeholder="New table name" aria-label="Rename table">'
+                    . '<button type="button" class="btn btn-sm" id="ops-single-rename-btn">Rename</button>'
+                    . '</div>'
+                    . '<div class="grid-toolbar" style="margin-bottom:0;">'
+                    . '<input type="text" id="ops-single-copy-input" placeholder="Copy target table name" aria-label="Copy table name">'
+                    . '<label class="check-pill"><input type="checkbox" id="ops-single-copy-data" checked> Structure &amp; Data</label>'
+                    . '<button type="button" class="btn btn-sm" id="ops-single-copy-btn">Copy Table</button>'
+                    . '</div></div></div>'
+                    . '<div class="card" id="ops-table-options-card" data-ops-mysql><h3>Table Options</h3>'
+                    . '<div class="ops-form-grid">'
+                    . '<div class="ops-form-row"><label for="ops-single-engine">Storage Engine</label>'
+                    . '<input type="text" id="ops-single-engine" placeholder="e.g. InnoDB">'
+                    . '<button type="button" class="btn btn-sm" id="ops-single-engine-btn">Change Engine</button></div>'
+                    . '<div class="ops-form-row"><label for="ops-single-collation">Collation</label>'
+                    . '<input type="text" id="ops-single-collation" placeholder="e.g. utf8mb4_unicode_ci">'
+                    . '<button type="button" class="btn btn-sm" id="ops-single-collation-btn">Change Collation</button></div>'
+                    . '<div class="ops-form-row"><label for="ops-single-ai">AUTO_INCREMENT</label>'
+                    . '<input type="number" id="ops-single-ai" min="1" placeholder="e.g. 1">'
+                    . '<button type="button" class="btn btn-sm" id="ops-single-ai-btn">Set AUTO_INCREMENT</button></div>'
+                    . '</div></div>'
+                    . '<div class="card" style="border-color:var(--danger-border, var(--border));"><h3 style="color:var(--danger);">Danger Zone</h3>'
+                    . '<div class="grid-toolbar" style="margin-bottom:0;">'
+                    . '<button type="button" class="btn btn-sm btn-soft-danger" id="ops-single-truncate-btn">Truncate Table</button>'
+                    . '<button type="button" class="btn btn-sm btn-danger" id="ops-single-drop-btn">Drop Table</button>'
+                    . '</div></div>'
+                    . '</div></div>'
+                    . '<div id="ops-db-scope">'
+                    . '<div class="grid-toolbar"><h2>Operations &amp; Overview</h2>'
+                    . '<div class="grid-toolbar-group" style="margin-inline-start:auto;">'
+                    . '<button type="button" class="btn" id="ops-refresh-btn">Refresh</button>'
+                    . '</div></div>'
+                    . '<div id="ops-loading" class="loading-banner" hidden><span class="dd-spinner" aria-hidden="true"></span><span>Loading database overview…</span></div>'
+                    . '<div class="grid-toolbar" id="ops-table-actions">'
+                    . '<button type="button" class="btn btn-sm" data-table-op="analyze">Analyze</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op="optimize" data-ops-mysql>Optimize</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op="repair" data-ops-mysql>Repair</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op="check">Check</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op="vacuum" data-ops-vac hidden>Vacuum</button>'
+                    . '<span class="toolbar-sep" aria-hidden="true"></span>'
+                    . '<button type="button" class="btn btn-sm" data-table-op="rename">Rename</button>'
+                    . '<button type="button" class="btn btn-sm" data-table-op="copy">Copy</button>'
+                    . '<span class="toolbar-sep" aria-hidden="true"></span>'
+                    . '<button type="button" class="btn btn-sm btn-soft-danger" data-table-op="truncate">Truncate</button>'
+                    . '<button type="button" class="btn btn-sm btn-danger" data-table-op="drop">Drop</button>'
+                    . '</div>'
+                    . '<div class="table-wrap"><table class="data-grid"><thead><tr>'
+                    . '<th><input type="checkbox" id="ops-select-all" aria-label="Select all tables"></th>'
+                    . '<th>Table</th><th>Engine</th><th class="num-col">Rows</th><th class="num-col">Data</th><th class="num-col">Index</th><th class="num-col">Overhead</th><th>Collation</th><th>Comment</th>'
+                    . '</tr></thead><tbody id="ops-overview-body"></tbody></table></div></div>';
+            } elseif ($tabId === 'sql') {
+                $html .= '<div class="grid-toolbar"><h2>SQL Console</h2>'
+                    . '<div class="grid-toolbar-group" style="margin-inline-start:auto;">'
+                    . '<button type="button" class="btn" id="sql-clear-btn">Clear</button>'
+                    . '<button type="button" class="btn" id="sql-bookmark-btn">Bookmark</button>'
+                    . '<button type="button" class="btn" id="sql-explain-btn">EXPLAIN</button>'
+                    . '<button type="button" class="btn btn-primary" id="sql-run-btn">Run (Ctrl+Enter)</button>'
+                    . '</div></div>'
+                    . '<div class="editor-container">'
+                    . '<div class="editor-gutter" id="sql-gutter" aria-hidden="true">1</div>'
+                    . '<textarea id="sql-textarea" class="editor-textarea" spellcheck="false" aria-label="SQL Query Editor" placeholder="SELECT * FROM ... (Ctrl+Space for autocomplete, Ctrl+Enter to run)"></textarea>'
+                    . '<div class="autocomplete-pop" id="sql-autocomplete" hidden></div>'
+                    . '</div>'
+                    . '<div id="sql-results-area" style="margin-top:0.85rem;display:grid;gap:0.75rem;"></div>'
+                    . '<details class="disclosure"><summary>Query History &amp; Bookmarks</summary><div class="disclosure-body">'
+                    . '<div class="sql-saved-grid">'
+                    . '<section><h3>Query History</h3><div id="sql-history-list" class="sql-saved-list"></div></section>'
+                    . '<section><h3>Bookmarks</h3><div id="sql-bookmarks-list" class="sql-saved-list"></div></section>'
+                    . '</div></div></details>';
+            } elseif ($tabId === 'import') {
+                $limits = $this->config->getRuntimeLimits();
+                $maxHint = 'Accepted: .sql, .sql.gz, .sql.zip · Chunked upload (server limit: ' . $this->esc((string) ($limits['upload_max_filesize_raw'] ?: 'auto')) . ')';
+                $html .= '<h2>Chunked SQL Import</h2>'
+                    . '<input type="file" id="import-file-input" class="sr-only" accept=".sql,.gz,.zip,.sql.gz,.sql.zip">'
+                    . '<label for="import-file-input" class="upload-zone" id="import-dropzone">'
+                    . '<span class="upload-zone-ico">' . $this->icon('i-upload') . '</span>'
+                    . '<span class="upload-zone-title">Click to choose SQL file or drag &amp; drop</span>'
+                    . '<span class="upload-zone-sub" id="import-file-meta">' . $maxHint . '</span>'
+                    . '</label>'
+                    . '<div class="import-options">'
+                    . '<label class="check-pill"><input type="checkbox" id="import-continue-cb"> Continue on error</label>'
+                    . '<label class="check-pill"><input type="checkbox" id="import-fk-cb"> Disable FK checks</label>'
+                    . '<label class="check-pill"><input type="checkbox" id="import-tx-cb"> Wrap in transaction</label>'
+                    . '</div>'
+                    . '<div class="grid-toolbar">'
+                    . '<button type="button" class="btn btn-primary" id="import-start-btn">Start Import</button>'
+                    . '<button type="button" class="btn" id="import-pause-btn" hidden>Pause</button>'
+                    . '<button type="button" class="btn btn-danger" id="import-abort-btn" hidden>Abort</button>'
+                    . '</div>'
+                    . '<div id="import-progress-box" hidden style="display:grid;gap:0.5rem;">'
+                    . '<div class="grid-meta"><span id="import-phase-label">Uploading...</span><span id="import-stats-label"></span></div>'
+                    . '<div class="progress-track"><div class="progress-fill" id="import-progress-fill"></div></div>'
+                    . '<pre id="import-errors-pre" class="sql-preview" hidden style="white-space:pre-wrap;"></pre>'
+                    . '</div>';
+            } elseif ($tabId === 'export') {
+                $html .= '<h2>Streaming Multi-Format Export</h2>'
+                    . '<form id="export-form" method="POST" action="' . $this->esc($selfUrl) . '" style="display:grid;gap:0.85rem;max-width:680px;">'
+                    . '<input type="hidden" name="action" value="export_stream">'
+                    . '<input type="hidden" name="csrf_token" value="' . $this->esc($csrfToken) . '">'
+                    . '<input type="hidden" name="database" id="export-db-input" value="">'
+                    . '<input type="hidden" name="schema" id="export-schema-input" value="">'
+                    . '<input type="hidden" name="tables" id="export-tables-input" value="[]">'
+                    . '<div class="two-col">'
+                    . '<div class="field"><label for="export-format">Format</label>'
+                    . '<select id="export-format" name="format">'
+                    . '<option value="sql">SQL</option><option value="csv">CSV</option><option value="tsv">TSV</option>'
+                    . '<option value="json">JSON</option><option value="xml">XML</option><option value="yaml">YAML</option>'
+                    . '<option value="markdown">Markdown</option><option value="php">PHP Array</option>'
+                    . '</select></div>'
+                    . '<div class="field"><label for="export-compression">Compression</label>'
+                    . '<select id="export-compression" name="compression"><option value="none">None (Plain)</option><option value="gz">Gzip (.gz)</option><option value="zip">ZIP (.zip)</option></select></div>'
+                    . '</div>'
+                    . '<div class="export-options">'
+                    . '<label class="check-pill" data-export-opt="sql"><input type="checkbox" name="structure" value="1" checked> Structure</label>'
+                    . '<label class="check-pill"><input type="checkbox" name="data" value="1" checked> Data</label>'
+                    . '<label class="check-pill" data-export-opt="sql"><input type="checkbox" name="drop_if_exists" value="1"> DROP IF EXISTS</label>'
+                    . '<label class="check-pill" data-export-opt="csv" hidden><input type="checkbox" name="bom" value="1"> UTF-8 BOM</label>'
+                    . '<label class="check-pill" data-export-opt="csv" hidden><input type="checkbox" name="formula_guard" value="1" checked> CSV Formula Guard</label>'
+                    . '</div>'
+                    . '<details class="disclosure" id="export-tables-disclosure"><summary>Tables (<span id="export-tables-summary">All tables</span>)</summary>'
+                    . '<div class="disclosure-body">'
+                    . '<div class="grid-toolbar">'
+                    . '<label class="check-pill"><input type="checkbox" id="export-tables-all" checked> All tables</label>'
+                    . '<input type="search" id="export-tables-filter" placeholder="Filter tables..." aria-label="Filter export tables" style="flex:1 1 160px;">'
+                    . '<button type="button" class="btn btn-sm" id="export-tables-select-all">Select all</button>'
+                    . '<button type="button" class="btn btn-sm" id="export-tables-select-none">None</button>'
+                    . '</div>'
+                    . '<div class="export-tables-list" id="export-tables-list"></div>'
+                    . '</div></details>'
+                    . '<div><button type="submit" class="btn btn-primary">' . $this->icon('i-download') . '<span>Download Streaming Export</span></button></div>'
+                    . '</form>';
+            } elseif ($tabId === 'privileges') {
+                $html .= '<div class="grid-toolbar"><h2>Users &amp; Privileges</h2>'
+                    . '<button type="button" class="btn" id="priv-refresh-btn" style="margin-inline-start:auto;">Refresh</button></div>'
+                    . '<div id="priv-loading" class="loading-banner" hidden><span class="dd-spinner" aria-hidden="true"></span><span>Loading privileges…</span></div>'
+                    . '<div id="priv-notice" class="sql-preview" hidden style="margin-bottom:0.75rem;white-space:pre-wrap;"></div>'
+                    . '<form id="priv-ddl-form" class="grid-toolbar">'
+                    . '<select id="priv-op" aria-label="Privilege operation"><option value="create_user">Create User</option><option value="drop_user">Drop User</option><option value="grant">Grant</option><option value="revoke">Revoke</option></select>'
+                    . '<input type="text" id="priv-user" placeholder="Username" aria-label="Username" autocomplete="off" data-lpignore="true" readonly onfocus="this.removeAttribute(\'readonly\')" required>'
+                    . '<input type="text" id="priv-host" value="localhost" placeholder="Host (%)" aria-label="Host" autocomplete="off">'
+                    . '<input type="password" id="priv-pass" placeholder="Password (create)" aria-label="Password" autocomplete="new-password" data-lpignore="true" readonly onfocus="this.removeAttribute(\'readonly\')">'
+                    . '<input type="text" id="priv-grant" value="SELECT, INSERT, UPDATE" placeholder="Privileges" aria-label="Privileges">'
+                    . '<input type="text" id="priv-db" value="*" placeholder="Database (*)" aria-label="Target database">'
+                    . '<button type="button" class="btn" id="priv-preview-btn">Preview DDL</button>'
+                    . '<button type="submit" class="btn btn-primary">Apply</button>'
+                    . '</form>'
+                    . '<pre id="priv-ddl-pre" class="sql-preview" hidden style="margin-bottom:0.75rem;white-space:pre-wrap;"></pre>'
+                    . '<div class="table-wrap"><table class="data-grid"><thead><tr><th>User</th><th>Host</th><th>Risk Flags</th></tr></thead><tbody id="priv-users-body"></tbody></table></div>';
+            } elseif ($tabId === 'monitor') {
+                $html .= '<div class="grid-toolbar"><h2>Server Monitor</h2>'
+                    . '<div class="grid-toolbar-group" style="margin-inline-start:auto;">'
+                    . '<button type="button" class="btn" id="mon-autorefresh-btn">Auto-refresh: Off</button>'
+                    . '<button type="button" class="btn btn-primary" id="mon-refresh-btn">Refresh</button>'
+                    . '</div></div>'
+                    . '<div id="mon-loading" class="loading-banner" hidden><span class="dd-spinner" aria-hidden="true"></span><span>Loading server metrics…</span></div>'
+                    . '<details class="disclosure" id="mon-restricted-wrap" hidden style="margin-bottom:0.75rem;"><summary class="muted" style="font-size:0.8125rem;"><span>Restricted host notices (<span id="mon-restricted-count">0</span>)</span></summary><div id="mon-restricted" class="disclosure-body muted" style="font-size:0.8125rem;white-space:pre-wrap;"></div></details>'
+                    . '<div class="kpi-grid" id="mon-kpis"></div>'
+                    . '<h3>Processlist</h3>'
+                    . '<div class="table-wrap" style="margin-bottom:1rem;"><table class="data-grid"><thead id="mon-proc-head"></thead><tbody id="mon-proc-body"></tbody></table></div>'
+                    . '<div class="grid-toolbar"><h3>Server Variables</h3>'
+                    . '<input type="search" id="mon-var-filter" placeholder="Filter variables..." aria-label="Filter variables" style="margin-inline-start:auto;"></div>'
+                    . '<div class="table-wrap"><table class="data-grid"><thead><tr><th>Variable</th><th>Value</th></tr></thead><tbody id="mon-vars-body"></tbody></table></div>';
+            } elseif ($tabId === 'schema') {
+                $html .= '<div class="grid-toolbar"><h2>Interactive Schema / ER Diagram</h2>'
+                    . '<div class="grid-toolbar-group" style="margin-inline-start:auto;">'
+                    . '<label class="check-pill"><input type="checkbox" id="er-show-inferred" checked> Show inferred relations</label>'
+                    . '<input type="search" id="er-filter" placeholder="Filter tables..." aria-label="Filter ER tables">'
+                    . '<div class="segmented" role="group" aria-label="Zoom controls">'
+                    . '<button type="button" id="er-zoom-out" aria-label="Zoom out">-</button>'
+                    . '<button type="button" id="er-zoom-reset" aria-label="Reset zoom">100%</button>'
+                    . '<button type="button" id="er-zoom-in" aria-label="Zoom in">+</button>'
+                    . '</div>'
+                    . '<button type="button" class="btn btn-primary btn-sm" id="er-download-svg">Download .svg</button>'
+                    . '</div></div>'
+                    . '<div id="er-loading" class="loading-banner" hidden><span class="dd-spinner" aria-hidden="true"></span><span>Loading schema diagram…</span></div>'
+                    . '<div class="er-viewport" id="er-viewport">'
+                    . '<svg class="er-svg" id="er-svg" xmlns="http://www.w3.org/2000/svg" tabindex="0" aria-label="Entity Relationship Diagram"></svg>'
+                    . '</div>';
+            } elseif ($tabId === 'insert') {
+                $html .= '<div class="card">'
+                    . '<div class="toolbar"><h2>Insert Row</h2>'
+                    . '<button type="button" class="btn btn-sm ml-auto" id="insert-tab-reload">Reload Columns</button></div>'
+                    . '<div id="insert-tab-empty" class="empty-state"><h3>No table selected</h3>'
+                    . '<p>Select a table from the sidebar to insert a new row.</p></div>'
+                    . '<form id="insert-tab-form" class="dialog-body" enctype="multipart/form-data" hidden>'
+                    . '<div id="insert-tab-fields" class="row-form-grid"></div>'
+                    . '<div class="dialog-foot">'
+                    . '<button type="submit" class="btn btn-primary">Insert Row</button>'
+                    . '</div></form></div>';
+            } else {
+                $note = 'This view is not available yet.';
+                $html .= '<h2>' . $this->esc($tabLabel) . '</h2>'
+                    . '<div class="empty-state"><h3>' . $this->esc($tabLabel) . '</h3><p>' . $this->esc($note) . '</p></div>';
+            }
+            $html .= '</section>';
+            $firstPanel = false;
+        }
+        $html .= '</main></div>';
+
+        $html .= $this->renderConnectDialog($selfUrl, $csrfToken, $sqliteEnabled);
+        $html .= $this->renderRuntimeDialog();
+        if ($appAuthEnabled) {
+            $html .= $this->renderChangePasswordDialog($selfUrl, $csrfToken);
+        }
+        $html .= $this->renderConfirmDialog();
+        $html .= '<div class="row-menu" id="row-context-menu" role="menu" hidden>'
+            . '<button type="button" role="menuitem" data-row-action="inspect">' . $this->icon('i-expand') . '<span>Inspect / Edit Cell</span></button>'
+            . '<button type="button" role="menuitem" data-row-action="edit">' . $this->icon('i-edit') . '<span>Edit row</span></button>'
+            . '<button type="button" role="menuitem" data-row-action="clone">' . $this->icon('i-copy') . '<span>Clone as new</span></button>'
+            . '<button type="button" role="menuitem" data-row-action="copy">' . $this->icon('i-code') . '<span>Copy row JSON</span></button>'
+            . '<hr class="menu-sep">'
+            . '<button type="button" role="menuitem" class="danger" data-row-action="delete">' . $this->icon('i-trash') . '<span>Delete row</span></button>'
+            . '</div>'
+            . '<div class="row-menu" id="overview-context-menu" role="menu" hidden>'
+            . '<button type="button" role="menuitem" data-overview-action="browse">' . $this->icon('i-table') . '<span>Browse Data</span></button>'
+            . '<button type="button" role="menuitem" data-overview-action="structure">' . $this->icon('i-sliders') . '<span>Structure</span></button>'
+            . '<button type="button" role="menuitem" data-overview-action="insert">' . $this->icon('i-plus') . '<span>Insert Row</span></button>'
+            . '<hr class="menu-sep">'
+            . '<button type="button" role="menuitem" data-overview-action="export">' . $this->icon('i-download') . '<span>Export</span></button>'
+            . '<button type="button" role="menuitem" data-overview-action="optimize">' . $this->icon('i-refresh') . '<span>Optimize</span></button>'
+            . '<hr class="menu-sep">'
+            . '<button type="button" role="menuitem" class="danger" data-overview-action="truncate">' . $this->icon('i-alert') . '<span>Truncate</span></button>'
+            . '<button type="button" role="menuitem" class="danger" data-overview-action="drop">' . $this->icon('i-trash') . '<span>Drop</span></button>'
+            . '</div>'
+            . '<dialog id="row-crud-dialog" class="sheet-mobile" aria-labelledby="row-crud-title">'
+            . '<div class="dialog-head"><h3 id="row-crud-title">Insert Row</h3>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="row-crud-dialog" aria-label="Close">' . $this->icon('i-x') . '</button></div>'
+            . '<form id="row-crud-form" class="dialog-body" enctype="multipart/form-data">'
+            . '<div id="row-crud-fields" class="row-form-grid"></div>'
+            . '</form>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="row-crud-dialog">Cancel</button>'
+            . '<button type="submit" form="row-crud-form" class="btn btn-primary" id="row-crud-submit">Save Row</button>'
+            . '</div></dialog>'
+            . '<dialog id="cell-inspector-dialog" class="dialog-drawer" aria-labelledby="cell-inspector-title">'
+            . '<div class="dialog-head"><h3 id="cell-inspector-title">Cell Inspector</h3>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="cell-inspector-dialog" aria-label="Close Cell Inspector">' . $this->icon('i-x') . '</button></div>'
+            . '<div class="dialog-body">'
+            . '<div class="cell-meta-bar" id="cell-inspector-meta"></div>'
+            . '<div class="cell-toolbar" id="cell-inspector-toolbar">'
+            . '<span class="badge" id="cell-inspector-format-badge">Text</span>'
+            . '<button type="button" class="btn btn-sm" id="cell-inspector-copy">' . $this->icon('i-copy') . '<span>Copy</span></button>'
+            . '<button type="button" class="btn btn-sm" id="cell-inspector-format" hidden>Format JSON</button>'
+            . '<button type="button" class="btn btn-sm" id="cell-inspector-minify" hidden>Minify</button>'
+            . '<button type="button" class="btn btn-sm btn-active" id="cell-inspector-wrap" aria-pressed="true">Wrap</button>'
+            . '<button type="button" class="btn btn-sm" id="cell-inspector-null" hidden>Set NULL</button>'
+            . '<button type="button" class="btn btn-sm" id="cell-inspector-download" hidden>Download BLOB</button>'
+            . '</div>'
+            . '<textarea id="cell-inspector-editor" class="cell-editor-area" spellcheck="false" aria-label="Cell value"></textarea>'
+            . '<pre id="cell-inspector-pre" hidden style="max-height:60dvh;overflow:auto;background:var(--surface-2);padding:0.75rem;border-radius:var(--radius-sm);font-size:0.8125rem;white-space:pre-wrap;word-break:break-word;margin:0;"></pre>'
+            . '</div>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="cell-inspector-dialog">Close</button>'
+            . '<button type="button" class="btn btn-primary" id="cell-inspector-save" hidden>Save</button>'
+            . '</div></dialog>'
+            . '<dialog id="bulk-edit-dialog" class="sheet-mobile" aria-labelledby="bulk-edit-title">'
+            . '<div class="dialog-head"><h3 id="bulk-edit-title">Bulk Update Selected Rows</h3>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="bulk-edit-dialog" aria-label="Close">' . $this->icon('i-x') . '</button></div>'
+            . '<form id="bulk-edit-form" class="dialog-body">'
+            . '<div class="field"><label for="bulk-edit-col">Column</label><select id="bulk-edit-col"></select></div>'
+            . '<div class="field"><label for="bulk-edit-val">New Value</label><input id="bulk-edit-val" type="text"></div>'
+            . '<div class="field"><label><input type="checkbox" id="bulk-edit-null"> Set to NULL</label></div>'
+            . '</form>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="bulk-edit-dialog">Cancel</button>'
+            . '<button type="submit" form="bulk-edit-form" class="btn btn-primary">Apply to Selected</button>'
+            . '</div></dialog>'
+            . '<dialog id="create-db-dialog" class="sheet-mobile" aria-labelledby="create-db-title">'
+            . '<div class="dialog-head"><h3 id="create-db-title">Create Database</h3>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="create-db-dialog" aria-label="Close">' . $this->icon('i-x') . '</button></div>'
+            . '<form id="create-db-form" class="dialog-body">'
+            . '<div class="field"><label for="create-db-name">Database name</label><input id="create-db-name" type="text" placeholder="e.g. app_db or data.sqlite" required></div>'
+            . '<div class="field"><label for="create-db-charset">Charset / Encoding (optional)</label><input id="create-db-charset" type="text" placeholder="e.g. utf8mb4"></div>'
+            . '</form>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="create-db-dialog">Cancel</button>'
+            . '<button type="submit" form="create-db-form" class="btn btn-primary">Create Database</button>'
+            . '</div></dialog>'
+            . '<dialog id="drop-db-dialog" class="sheet-mobile" aria-labelledby="drop-db-title">'
+            . '<div class="dialog-head"><h3 id="drop-db-title">Confirm Drop Database</h3>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="drop-db-dialog" aria-label="Close">' . $this->icon('i-x') . '</button></div>'
+            . '<form id="drop-db-form" class="dialog-body">'
+            . '<p>Type the exact database name <strong id="drop-db-target"></strong> to permanently drop it.</p>'
+            . '<div class="field"><label for="drop-db-confirm-input">Database name</label><input id="drop-db-confirm-input" type="text" required></div>'
+            . '</form>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="drop-db-dialog">Cancel</button>'
+            . '<button type="submit" form="drop-db-form" class="btn btn-danger">Drop Database</button>'
+            . '</div></dialog>'
+            . '<dialog id="table-op-name-dialog" class="sheet-mobile" aria-labelledby="table-op-name-title">'
+            . '<div class="dialog-head"><h3 id="table-op-name-title">Target Table Name</h3>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="table-op-name-dialog" aria-label="Close">' . $this->icon('i-x') . '</button></div>'
+            . '<form id="table-op-name-form" class="dialog-body">'
+            . '<div class="field"><label for="table-op-new-name">New table name</label><input id="table-op-new-name" type="text" required></div>'
+            . '<div class="field" id="table-op-with-data-wrap"><label><input type="checkbox" id="table-op-with-data" checked> Copy data rows</label></div>'
+            . '</form>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="table-op-name-dialog">Cancel</button>'
+            . '<button type="submit" form="table-op-name-form" class="btn btn-primary">Confirm</button>'
+            . '</div></dialog>';
+        return $html;
+    }
+
+    /**
+     * @param array $profile
+     */
+    private function profileDisplayLabel(array $profile, string $connectionId): string
+    {
+        $label = trim((string) ($profile['label'] ?? ''));
+        if ($label !== '') {
+            return $label;
+        }
+        $database = trim((string) ($profile['database'] ?? ''));
+        if ($database !== '') {
+            return $database;
+        }
+        $host = trim((string) ($profile['host'] ?? ''));
+        if ($host !== '') {
+            return $host;
+        }
+        $engine = trim((string) ($profile['engine'] ?? ''));
+        if ($engine !== '') {
+            return $engine;
+        }
+        return $connectionId !== '' ? $connectionId : 'Connection';
+    }
+
+    private function renderConnectDialog(string $selfUrl, string $csrfToken, bool $sqliteEnabled): string
+    {
+        $segHtml = '<button type="button" data-engine-seg="mysql" aria-pressed="true">MySQL / MariaDB</button>'
+            . '<button type="button" data-engine-seg="postgresql" aria-pressed="false">PostgreSQL</button>';
+        if ($sqliteEnabled) {
+            $segHtml .= '<button type="button" data-engine-seg="sqlite" aria-pressed="false">SQLite 3</button>';
+        }
+        $html = '<dialog id="connect-dialog" class="sheet-mobile" aria-labelledby="connect-title">'
+            . '<div class="dialog-head"><h2 id="connect-title">Connect to Database</h2>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="connect-dialog" aria-label="Close connection dialog">' . $this->icon('i-x') . '</button></div>'
+            . '<div class="dialog-body">'
+            . '<p class="form-error" id="connect-error" role="alert" hidden></p>'
+            . '<form id="connect-form" method="post" action="' . $this->esc($selfUrl) . '" class="form-grid">'
+            . '<input type="hidden" name="action" value="connect">'
+            . '<input type="hidden" name="csrf_token" value="' . $this->esc($csrfToken) . '">'
+            . '<input type="hidden" id="conn-engine" name="engine" value="mysql">'
+            . '<div class="field"><label for="preset-select">Saved presets (this device)</label>'
+            . '<div class="password-row" style="gap:6px;"><select id="preset-select" name="preset_select"><option value="">Select a saved preset…</option></select>'
+            . '<button type="button" class="btn btn-icon danger-hover" id="preset-delete" title="Delete selected preset" aria-label="Delete selected preset" disabled>' . $this->icon('i-trash') . '</button></div>'
+            . '</div>'
+            . '<div class="field"><span class="field-label" style="font-size:12px;font-weight:500;color:var(--muted);">Engine</span>'
+            . '<div class="segmented segmented-full" id="conn-engine-seg" role="group" aria-label="Database engine">' . $segHtml . '</div></div>'
+            . '<div class="two-col" data-conn-group="server">'
+            . '<div class="field"><label for="conn-host">Host</label>'
+            . '<input id="conn-host" type="text" name="host" value="localhost" placeholder="localhost" autocomplete="off"></div>'
+            . '<div class="field"><label for="conn-port">Port</label>'
+            . '<input id="conn-port" type="number" name="port" min="0" max="65535" inputmode="numeric" placeholder="3306"></div>'
+            . '</div>'
+            . '<div class="field"><label for="conn-database" id="conn-database-label">Database (optional)</label>'
+            . '<input id="conn-database" type="text" name="database" placeholder="Leave blank to pick after connecting" autocomplete="off"></div>'
+            . '<div class="field" id="sqlite-browse-field" hidden><span class="hint" id="sqlite-browse-status">Browse files inside the SQLite root, or type a new .sqlite file name to create it.</span>'
+            . '<button type="button" class="btn btn-sm" id="sqlite-browse-btn">' . $this->icon('i-folder') . '<span>Browse SQLite files</span></button>'
+            . '<div id="sqlite-browse-list" class="browse-list" aria-live="polite"></div></div>'
+            . '<div class="two-col" data-conn-group="server">'
+            . '<div class="field"><label for="conn-username">Username</label>'
+            . '<input id="conn-username" type="text" name="username" autocomplete="off" data-lpignore="true" data-1p-ignore="true" readonly onfocus="this.removeAttribute(\'readonly\')"></div>'
+            . '<div class="field"><label for="conn-password">Password</label>'
+            . '<div class="password-row"><input id="conn-password" type="password" name="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" readonly onfocus="this.removeAttribute(\'readonly\')">'
+            . '<button type="button" class="icon-btn" data-password-toggle data-target="conn-password" aria-label="Show password" aria-pressed="false">'
+            . '<span data-pw-state="hidden">' . $this->icon('i-eye') . '</span><span data-pw-state="shown" hidden>' . $this->icon('i-eye-off') . '</span>'
+            . '</button></div></div>'
+            . '</div>'
+            . '<details class="disclosure" id="conn-advanced">'
+            . '<summary>Advanced options (Socket, SSL, Label)</summary>'
+            . '<div class="disclosure-body form-grid">'
+            . '<div class="field" data-conn-group="server"><label for="conn-socket">Unix socket</label>'
+            . '<input id="conn-socket" type="text" name="socket" placeholder="/run/mysqld/mysqld.sock" autocomplete="off" list="socket-hints">'
+            . '<datalist id="socket-hints"><option value="/run/mysqld/mysqld.sock"></option><option value="/var/run/mysqld/mysqld.sock"></option></datalist></div>'
+            . '<div class="field" data-conn-group="pg" hidden><label for="conn-schema">Schema</label>'
+            . '<input id="conn-schema" type="text" name="schema" placeholder="public" autocomplete="off"></div>'
+            . '<div class="field"><label for="conn-label">Profile label</label>'
+            . '<input id="conn-label" type="text" name="label" placeholder="e.g. Production" autocomplete="off"></div>'
+            . '<div class="check-row" data-conn-group="server"><input id="conn-ssl" type="checkbox" name="ssl" value="1">'
+            . '<label for="conn-ssl">Use SSL/TLS</label></div>'
+            . '<div class="field" data-conn-group="pg" hidden><label for="conn-sslmode">SSL mode</label>'
+            . '<select id="conn-sslmode" name="sslmode"><option value="prefer">Prefer</option><option value="require">Require</option><option value="disable">Disable</option><option value="verify-full">Verify full</option></select></div>'
+            . '<div class="field" id="conn-sslca-wrap" data-conn-group="server" hidden><label for="conn-sslca">SSL CA path (optional)</label>'
+            . '<input id="conn-sslca" type="text" name="ssl_ca" placeholder="/etc/ssl/certs/ca.pem" autocomplete="off"></div>'
+            . '</div></details>'
+            . '<div class="check-row"><input id="conn-save-preset" type="checkbox" name="save_preset" value="1" checked>'
+            . '<label for="conn-save-preset">Save non-sensitive preset on this device</label></div>'
+            . '</form></div>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="connect-dialog">Cancel</button>'
+            . '<button type="submit" form="connect-form" class="btn btn-primary" id="connect-submit">Connect</button>'
+            . '</div></dialog>';
+        return $html;
+    }
+
+    private function renderRuntimeDialog(): string
+    {
+        $html = '<dialog id="runtime-dialog" class="dialog-drawer" aria-labelledby="runtime-title">'
+            . '<div class="dialog-head"><h2 id="runtime-title">Server &amp; PHP Environment</h2>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="runtime-dialog" aria-label="Close runtime info">' . $this->icon('i-x') . '</button></div>'
+            . '<div class="dialog-body"><div id="runtime-content" role="status"><p class="muted">Loading runtime information…</p></div></div>'
+            . '</dialog>';
+        return $html;
+    }
+
+    private function renderChangePasswordDialog(string $selfUrl, string $csrfToken): string
+    {
+        $html = '<dialog id="change-password-dialog" class="sheet-mobile" aria-labelledby="change-password-title">'
+            . '<div class="dialog-head"><h2 id="change-password-title">Change Password</h2>'
+            . '<button type="button" class="btn btn-icon" data-close-dialog="change-password-dialog" aria-label="Close change password dialog">' . $this->icon('i-x') . '</button></div>'
+            . '<div class="dialog-body">'
+            . '<p class="form-error" id="change-password-error" role="alert" hidden></p>'
+            . '<form id="change-password-form" method="post" action="' . $this->esc($selfUrl) . '" class="form-grid">'
+            . '<input type="hidden" name="action" value="change_password">'
+            . '<input type="hidden" name="csrf_token" value="' . $this->esc($csrfToken) . '">'
+            . '<input type="text" name="username" autocomplete="username" value="datadock-admin" class="sr-only" tabindex="-1" aria-hidden="true">';
+        $fields = [
+            ['cp-current', 'Current password', 'current_password'],
+            ['cp-new', 'New password', 'new_password'],
+            ['cp-confirm', 'Confirm new password', 'confirm'],
+        ];
+        foreach ($fields as $field) {
+            $html .= '<div class="field"><label for="' . $this->esc($field[0]) . '">' . $this->esc($field[1]) . '</label>'
+                . '<div class="password-row"><input id="' . $this->esc($field[0]) . '" type="password" name="' . $this->esc($field[2]) . '" minlength="8" required autocomplete="current-password">'
+                . '<button type="button" class="icon-btn" data-password-toggle data-target="' . $this->esc($field[0]) . '" aria-label="Show password" aria-pressed="false">'
+                . '<span data-pw-state="hidden">' . $this->icon('i-eye') . '</span><span data-pw-state="shown" hidden>' . $this->icon('i-eye-off') . '</span>'
+                . '</button></div></div>';
+        }
+        $html .= '</form></div>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" data-close-dialog="change-password-dialog">Cancel</button>'
+            . '<button type="submit" form="change-password-form" class="btn btn-primary" id="change-password-submit">Change password</button>'
+            . '</div></dialog>';
+        return $html;
+    }
+
+    private function renderConfirmDialog(): string
+    {
+        $html = '<dialog id="confirm-dialog" class="sheet-mobile" aria-labelledby="confirm-title">'
+            . '<div class="dialog-head"><h2 id="confirm-title">Confirm</h2>'
+            . '<button type="button" class="btn btn-icon" id="confirm-close" aria-label="Cancel confirmation">' . $this->icon('i-x') . '</button></div>'
+            . '<div class="dialog-body"><p id="confirm-message" style="margin:0"></p></div>'
+            . '<div class="modal-footer">'
+            . '<button type="button" class="btn" id="confirm-cancel">Cancel</button>'
+            . '<button type="button" class="btn btn-danger" id="confirm-ok">Confirm</button>'
+            . '</div></dialog>';
+        return $html;
+    }
+
 
 }
